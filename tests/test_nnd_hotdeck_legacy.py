@@ -28,7 +28,7 @@ import pytest
 from scipy.spatial.distance import cdist
 
 from statmatch import nnd_hotdeck
-from statmatch.nnd_hotdeck import _weighted_standardize
+from statmatch.nnd_hotdeck import _standardize, _weighted_standardize
 
 DATA = Path(__file__).parent / "data"
 FIXTURE = json.loads((DATA / "legacy_nnd_hotdeck_094a242.json").read_text())
@@ -84,6 +84,44 @@ def test_fixture_has_ties_and_both_scalings():
     rec, don, _ = _maker.legacy_data(0, True)
     out = nnd_hotdeck(rec, don, ["a", "b"], tie_break="first")
     assert (out["noad"] > 1).all()
+
+
+@pytest.mark.parametrize(
+    "dist_fun, dist",
+    [
+        ("euclidean", [3.17542861941904, 2.7420500052262033]),
+        ("manhattan", [4.483973643159784, 3.8582472606164324]),
+        ("minimax", [2.3651474905243655, 2.1238057675652313]),
+    ],
+)
+def test_a_variable_that_differs_only_at_weight_zero(dist_fun, dist):
+    """Its weighted deviation is 0, so 094a242 compared it in its own units."""
+    rec = pd.DataFrame({"a": [5, 3], "b": [0, 0], "c": [0, 4]})
+    don = pd.DataFrame({"a": [856, 866], "b": [0, 6], "c": [15, 6]})
+    kw = dict(dist_fun=dist_fun, don_weights=[1.0, 0.0])
+    out = nnd_hotdeck(
+        rec, don, ["a", "b", "c"], tie_break="first", standardize="if_weighted", **kw
+    )
+    assert out["noad.index"].tolist() == [0, 0]
+    np.testing.assert_allclose(out["dist.rd"], dist, rtol=1e-12)
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+@pytest.mark.parametrize("scale", [1e-100, 1e-3, 1.0, 1e6, 1e100])
+def test_standardizing_ordinary_data_changes_no_bit(scale, order):
+    """The guards against overflow and infinite values leave 0.1.0's results alone."""
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        rec, don = (rng.normal(3, 2, (n, 4)) for n in (6, 5))
+        rec[:, 1], don[:, 1] = 7.0, 7.0  # constant
+        w_rec, w_don = (rng.integers(0, 2, n) * rng.uniform(1, 3, n) for n in (6, 5))
+        w_rec[0] = 1.0
+        rec[w_rec > 0, 2], don[w_don > 0, 2] = 1.0, 1.0  # differs only at weight 0
+        rec, don = (np.array(x * scale, order=order) for x in (rec, don))
+        found = _standardize(rec, don, w_rec, w_don)
+        expected = _weighted_standardize(rec, don, w_rec, w_don)
+        for x, y in zip(found, expected):
+            np.testing.assert_array_equal(x, y)
 
 
 def test_new_defaults_differ_from_legacy_on_ties():

@@ -111,7 +111,7 @@ differed from the others. These calls are the exceptions:
 - **With cosine distance and an all-zero record.** 0.1.0 left the distance
   undefined, and could choose a donor at it.
 - **With infinite values, or values so large or small that their squares
-  overflow or vanish** (around 1e150 or 1e-150). 0.1.0 could choose a donor at an
+  overflow or vanish** (beyond about 1e120 or 1e-120). 0.1.0 could choose a donor at an
   infinite or undefined distance, or treat every donor as tied.
 - **With an unknown `dist_fun` or `constr_alg`, empty `match_vars`, or weights
   that are negative or not finite.** These now raise errors. 0.1.0 used Euclidean

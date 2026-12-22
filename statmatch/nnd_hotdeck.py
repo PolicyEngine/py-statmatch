@@ -317,8 +317,16 @@ def _standardize(rec_data, don_data, rec_weights, don_weights):
     rec_ok = np.isfinite(rec_data).all(axis=1)
     don_ok = np.isfinite(don_data).all(axis=1)
     if rec_ok.all() and don_ok.all():
+        # Rescale only the columns whose squares could overflow or vanish: one
+        # where only records of weight zero differ is compared in its own units.
+        # Rescaling each array separately keeps its memory order (_fill_missing).
+        exponents = _exponents(np.vstack([rec_data, don_data]), axis=0)
+        exponents[np.abs(exponents) < 400] = 0
         return _weighted_standardize(
-            *_scale_columns(rec_data, don_data), rec_weights, don_weights
+            np.ldexp(rec_data, -exponents),
+            np.ldexp(don_data, -exponents),
+            rec_weights,
+            don_weights,
         )
     rec_std, don_std = np.full_like(rec_data, np.nan), np.full_like(don_data, np.nan)
     if rec_ok.any() and don_ok.any():
@@ -378,7 +386,6 @@ def _exponents(data, **axis) -> np.ndarray:
 def _scale_columns(rec_data, don_data) -> tuple[np.ndarray, np.ndarray]:
     """Divide each column by a power of two, the same one in both data sets."""
     exponents = _exponents(np.vstack([rec_data, don_data]), axis=0)
-    # One array at a time, which keeps each one's memory order (see _fill_missing).
     return np.ldexp(rec_data, -exponents), np.ldexp(don_data, -exponents)
 
 
