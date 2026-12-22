@@ -117,10 +117,13 @@ differed from the others. These calls are the exceptions:
   that are negative or not finite.** These now raise errors. 0.1.0 used Euclidean
   distance or a greedy match without saying so.
 
-Outside these cases, the two versions gave the same donors and distances in
-40,000 random calls on one machine (macOS, 15 December 2026).
-`tests/test_nnd_hotdeck_legacy.py` checks 36 recorded cases, and records what
-0.1.0 did in most of the exceptions.
+Some calls that made 0.1.0 raise an error also work now, such as matching on
+boolean and numeric variables together.
+
+Outside these cases, the two versions give the same donors and distances. Random
+calls over ten column types, compared with 0.1.0 on one macOS machine, found no
+other exception. `tests/test_nnd_hotdeck_legacy.py` checks 36 recorded cases in
+CI, and records what 0.1.0 did in most of the exceptions.
 
 **Constrained donors can differ between platforms**, in either version, when
 weights vary and many records are identical. Many assignments then share the
