@@ -360,7 +360,10 @@ def _compute_donor_weights(
         positive = dist_matrix[(dist_matrix > 0) & np.isfinite(dist_matrix)]
         scale = np.median(positive) if positive.size else 1.0
 
-        weights = np.exp(-dist_matrix / scale)
+        # Weigh by how much farther than the nearest donor each one is. The factor
+        # that leaves out cancels below, and without it all weights could vanish.
+        nearest = dist_matrix.min(axis=1, keepdims=True)
+        weights = np.exp(-(dist_matrix - nearest) / scale)
 
         if k_neighbors is not None:
             # Zero out non-neighbors

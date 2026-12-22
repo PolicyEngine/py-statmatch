@@ -571,6 +571,19 @@ def test_bayesian_match_gives_incomplete_donors_no_weight(prior, k, bad):
     np.testing.assert_allclose(out["donor_weights"], 0.5)
 
 
+@pytest.mark.parametrize("dist_fun", ["euclidean", "mahalanobis"])
+def test_bayesian_match_weighs_donors_that_are_all_far_away(dist_fun):
+    """Next to the median distance, both are too far for their weights to be stored."""
+    rec = pd.DataFrame({"x": [0.0, 0.0, 0.0, 1e6]})
+    don = pd.DataFrame({"x": [1.0, 2.0], "z": [1.0, 2.0]})
+    kw = dict(prior="distance_weighted", dist_fun=dist_fun, n_samples=5)
+    weights = bayesian_match(rec, don, ["x"], "z", **kw)["donor_weights"]
+    np.testing.assert_allclose(weights.sum(axis=1), 1)
+    near, far = np.exp(-1 / 2), np.exp(-2 / 2)  # the median distance is 2
+    np.testing.assert_allclose(weights[0], np.array([near, far]) / (near + far))
+    np.testing.assert_allclose(weights[3], np.array([far, near]) / (near + far))
+
+
 @pytest.mark.parametrize("dist_fun", METRICS)
 def test_recipients_without_a_usable_donor_raise(dist_fun):
     rec, don = pd.DataFrame({"x": [1.0, np.inf]}), pd.DataFrame({"x": [1.0, 2.0]})
