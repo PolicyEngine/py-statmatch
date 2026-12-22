@@ -6,10 +6,15 @@ matching. It finds donor records for recipients by computing distances based
 on empirical cumulative distribution function (ECDF) percentage points.
 """
 
+from decimal import Decimal
+from numbers import Integral
 from typing import Dict, List, Optional, Union
 import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
+
+from statmatch._ids import class_blocks, match_ids
+from statmatch.nnd_hotdeck import _weight_vector
 
 
 def rank_nnd_hotdeck(
@@ -62,9 +67,13 @@ def rank_nnd_hotdeck(
     -------
     Dict[str, Union[np.ndarray, pd.DataFrame]]
         Dictionary containing:
-        - 'mtc.ids': DataFrame with recipient (rec.id) and donor (don.id) IDs
+        - 'mtc.ids': DataFrame with recipient (rec.id) and donor (don.id)
+          index labels
+        - 'noad.index': Array of donor positions (0-based)
         - 'dist.rd': Array of distances between matched recipients and donors
-        - 'noad': Array of available donors at minimum distance for each recipient
+        - 'noad': Array of available donors at minimum distance for each
+          recipient. The i-th recipient takes tied donor ``i % noad[i]``,
+          where R draws one at random.
     """
     # Default var_don to var_rec if not specified
     if var_don is None:
@@ -93,6 +102,10 @@ def rank_nnd_hotdeck(
     if weight_don is not None and weight_don not in data_don.columns:
         raise ValueError(f"Weight variable '{weight_don}' not found in donor data")
 
+    x_rec, x_don = data_rec[var_rec], data_don[var_don]
+    if x_rec.isna().any() or x_don.isna().any():
+        raise ValueError("The variables to rank must not have missing values")
+
     # Initialize results
     n_rec = len(data_rec)
     n_don = len(data_don)
@@ -101,79 +114,66 @@ def rank_nnd_hotdeck(
     distances = np.zeros(n_rec)
     noad = np.zeros(n_rec, dtype=int)
 
-    if don_class is not None:
-        # Process each donation class separately
-        rec_classes = data_rec[don_class].values
-        don_classes = data_don[don_class].values
-        unique_classes = np.unique(rec_classes)
+    w_rec, w_don = np.ones(n_rec), np.ones(n_don)
+    if weight_rec is not None:
+        w_rec = _exact_weights(data_rec[weight_rec])
+    if weight_don is not None:
+        w_don = _exact_weights(data_don[weight_don])
 
-        for cls in unique_classes:
-            if keep_t:
-                print(f"Processing donation class: {cls}")
-
-            # Get indices for this class
-            rec_mask = rec_classes == cls
-            don_mask = don_classes == cls
-
-            if not np.any(don_mask):
-                raise ValueError(f"No donors found for class '{cls}'")
-
-            rec_indices = np.where(rec_mask)[0]
-            don_global_indices = np.where(don_mask)[0]
-
-            # Extract data for this class
-            x_rec = data_rec.loc[rec_mask, var_rec].values
-            x_don = data_don.loc[don_mask, var_don].values
-
-            # Get weights if specified
-            w_rec = None
-            w_don = None
-            if weight_rec is not None:
-                w_rec = data_rec.loc[rec_mask, weight_rec].values
-            if weight_don is not None:
-                w_don = data_don.loc[don_mask, weight_don].values
-
-            # Perform matching within class
-            cls_don_indices, cls_distances, cls_noad = _rank_nnd_match(
-                x_rec, x_don, w_rec, w_don, constrained, constr_alg
-            )
-
-            # Store results, converting local indices to global
-            for i, rec_idx in enumerate(rec_indices):
-                donor_indices[rec_idx] = don_global_indices[cls_don_indices[i]]
-                distances[rec_idx] = cls_distances[i]
-                noad[rec_idx] = cls_noad[i]
-    else:
-        # No donation classes - match all recipients to all donors
-        x_rec = data_rec[var_rec].values
-        x_don = data_don[var_don].values
-
-        w_rec = None
-        w_don = None
-        if weight_rec is not None:
-            w_rec = data_rec[weight_rec].values
-        if weight_don is not None:
-            w_don = data_don[weight_don].values
-
-        donor_indices, distances, noad = _rank_nnd_match(
-            x_rec, x_don, w_rec, w_don, constrained, constr_alg
+    for label, rec_idx, don_idx in class_blocks(
+        data_rec, data_don, don_class, in_order=True
+    ):
+        if keep_t and don_class is not None:
+            print(f"Processing donation class: {label}")
+        local, distances[rec_idx], noad[rec_idx] = _rank_nnd_match(
+            _sortable(x_rec.iloc[rec_idx]),
+            _sortable(x_don.iloc[don_idx]),
+            w_rec[rec_idx],
+            w_don[don_idx],
+            constrained,
+            constr_alg,
         )
+        donor_indices[rec_idx] = don_idx[local]
 
     # Create results dictionary
-    mtc_ids = pd.DataFrame(
-        {
-            "rec.id": np.arange(n_rec),
-            "don.id": donor_indices,
-        }
-    )
-
     results = {
-        "mtc.ids": mtc_ids,
+        "mtc.ids": match_ids(data_rec, data_don, donor_indices),
+        "noad.index": donor_indices,
         "dist.rd": distances,
         "noad": noad,
     }
 
     return results
+
+
+def _exact_weights(column: pd.Series) -> np.ndarray:
+    """
+    Weights in a type whose sums don't lose the small ones and create ties.
+
+    Whole numbers become Python integers, which add up exactly. Integers, text and
+    Decimal keep every digit; other types are read as floats first. Weights with
+    fractions become double-precision floats, also when the column is narrower. The
+    shares of the total that _weighted_ecdf makes are double precision, as in R.
+    """
+    weights = _weight_vector(column, len(column), column.name)
+    if (weights == np.floor(weights)).all():
+        # Floats round whole numbers above 2**53, so take the types that can hold
+        # larger ones from the column. For any other type, the float is the value.
+        exact = [
+            round(Decimal(w))
+            if isinstance(w, (str, Decimal))
+            else int(w if isinstance(w, Integral) else f)
+            for w, f in zip(column, weights)
+        ]
+        return np.array(exact, dtype=object)
+    return weights
+
+
+def _sortable(column: pd.Series) -> np.ndarray:
+    """Values that sort as the column does: categories go by their order."""
+    if isinstance(column.dtype, pd.CategoricalDtype):
+        return column.cat.codes.to_numpy()
+    return column.to_numpy()
 
 
 def _weighted_ecdf(x: np.ndarray, w: Optional[np.ndarray] = None) -> np.ndarray:
@@ -204,9 +204,11 @@ def _weighted_ecdf(x: np.ndarray, w: Optional[np.ndarray] = None) -> np.ndarray:
     # Compute cumulative weights
     cum_weights = np.cumsum(w_sorted)
     total_weight = cum_weights[-1]
+    if total_weight == 0:
+        raise ValueError("Weights must not all be zero")
 
     # ECDF values at sorted positions
-    ecdf_sorted = cum_weights / total_weight
+    ecdf_sorted = (cum_weights / total_weight).astype(float)
 
     # Handle ties: all tied values get the same (maximum) ECDF value
     # Work backwards to assign max ECDF to ties
@@ -283,20 +285,15 @@ def _rank_nnd_match(
         min_distances = np.min(dist_matrix, axis=1)
         distances = min_distances
 
-        # Count donors at minimum distance
-        noad = np.sum(np.isclose(dist_matrix, min_distances[:, np.newaxis]), axis=1)
+        # Donors at exactly the minimum distance, as in R
+        is_min = dist_matrix == min_distances[:, np.newaxis]
+        noad = is_min.sum(axis=1)
 
-        # Find donor indices - when multiple donors at same distance,
-        # select one randomly (matching R behavior)
+        # Among tied donors R draws one at random; here the i-th recipient
+        # takes tied donor i modulo their number, so results are reproducible.
         donor_indices = np.zeros(n_rec, dtype=int)
         for i in range(n_rec):
-            candidates = np.where(np.isclose(dist_matrix[i], min_distances[i]))[0]
-            if len(candidates) == 1:
-                donor_indices[i] = candidates[0]
-            else:
-                # Random selection among tied donors
-                # Use a deterministic approach based on recipient index
-                # to ensure reproducibility
-                donor_indices[i] = candidates[i % len(candidates)]
+            candidates = np.flatnonzero(is_min[i])
+            donor_indices[i] = candidates[i % len(candidates)]
 
     return donor_indices, distances, noad

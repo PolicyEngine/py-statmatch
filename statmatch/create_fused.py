@@ -1,7 +1,10 @@
 """Implementation of create.fused for creating matched (synthetic) datasets."""
 
 from typing import List, Optional
+import numpy as np
 import pandas as pd
+
+from statmatch._ids import is_missing
 
 
 def create_fused(
@@ -53,6 +56,8 @@ def create_fused(
         If z_vars are not found in donor data.
         If dup_x=True but match_vars is not provided.
         If match_vars are not found in donor data.
+        If two donated variables would get the same name, or a ".don" name is
+        already a recipient variable.
 
     Examples
     --------
@@ -98,32 +103,84 @@ def create_fused(
         if missing_m:
             raise ValueError(f"Match variables {missing_m} not found in donor data")
 
+    # Two variables under one name would overwrite each other
+    don_names = [f"{var}.don" for var in match_vars] if dup_x else []
+    donated = list(z_vars) + don_names
+    clashes = {name for name in donated if donated.count(name) > 1}
+    clashes |= set(don_names) & set(data_rec.columns)
+    if clashes:
+        raise ValueError(f"Donated variables would overwrite {sorted(clashes)}")
+
     # Start with a copy of the recipient data
     result = data_rec.copy()
 
-    # Get donor IDs from mtc_ids
-    rec_ids = mtc_ids["rec.id"].values
-    don_ids = mtc_ids["don.id"].values
+    # mtc_ids holds index labels of data_rec and data_don, as in R's
+    # StatMatch, where they are row names. Check them before donating, so a
+    # table of positions read as labels fails instead of donating wrong rows.
+    donor_positions = _donor_positions(data_rec, data_don, mtc_ids)
 
-    # Create a mapping from recipient ID to donor ID
-    # Handle both integer indices and named indices
-    rec_id_to_don_id = dict(zip(rec_ids, don_ids))
-
-    # Donate z_vars from donor to recipient
+    # Donate z_vars from donor to recipient (missing where no donor)
     for z_var in z_vars:
-        donated_values = []
-        for rec_id in data_rec.index:
-            don_id = rec_id_to_don_id[rec_id]
-            donated_values.append(data_don.loc[don_id, z_var])
-        result[z_var] = donated_values
+        result[z_var] = _donate(data_rec, data_don, donor_positions, z_var)
 
     # If dup_x is True, also donate the matching variables with ".don" suffix
-    if dup_x and match_vars is not None:
-        for match_var in match_vars:
-            donated_values = []
-            for rec_id in data_rec.index:
-                don_id = rec_id_to_don_id[rec_id]
-                donated_values.append(data_don.loc[don_id, match_var])
-            result[f"{match_var}.don"] = donated_values
+    if dup_x:
+        for name, match_var in zip(don_names, match_vars):
+            result[name] = _donate(data_rec, data_don, donor_positions, match_var)
 
     return result
+
+
+def _donor_positions(
+    data_rec: pd.DataFrame, data_don: pd.DataFrame, mtc_ids: pd.DataFrame
+) -> np.ndarray:
+    """Donor row position of each recipient (-1 for none), checking the labels."""
+    rec_labels = data_rec.index.tolist()
+    don_labels = data_don.index.tolist()
+    for name, labels in (("data_rec", rec_labels), ("data_don", don_labels)):
+        if any(is_missing(label) for label in labels):
+            raise ValueError(
+                f"{name}'s index has missing labels, which can't identify a row "
+                "(a missing don.id marks a recipient with no donor)"
+            )
+    position = {label: i for i, label in enumerate(don_labels)}
+    if len(position) != len(don_labels):
+        raise ValueError("data_don's index must be unique to look up donors")
+
+    rec_ids = mtc_ids["rec.id"].tolist()
+    don_ids = mtc_ids["don.id"].tolist()
+    rec_id_to_don_id = dict(zip(rec_ids, don_ids))
+    if len(rec_id_to_don_id) != len(rec_ids):
+        raise ValueError("mtc_ids lists a recipient more than once")
+
+    unmatched = [r for r in rec_labels if r not in rec_id_to_don_id]
+    if unmatched:
+        raise ValueError(
+            f"{len(unmatched)} recipients in data_rec are not in mtc_ids "
+            f"(first: {unmatched[:5]}). mtc_ids must hold data_rec's index labels."
+        )
+    unknown = [d for d in don_ids if not is_missing(d) and d not in position]
+    if unknown:
+        raise ValueError(
+            f"{len(unknown)} donor ids in mtc_ids are not in data_don's index "
+            f"(first: {unknown[:5]}). mtc_ids must hold data_don's index labels."
+        )
+    matched = (rec_id_to_don_id[r] for r in rec_labels)
+    return np.array([-1 if is_missing(d) else position[d] for d in matched], dtype=int)
+
+
+def _donate(data_rec, data_don, donor_positions, var) -> pd.Series:
+    """Donor values of ``var`` in recipient order (missing where no donor)."""
+    values = data_don[var].reset_index(drop=True)
+    donated = values.reindex(donor_positions)  # -1 is in no RangeIndex
+    if donated.dtype != values.dtype:
+        # This type can't hold a missing value, so pandas changed it, perhaps to
+        # one that rounds large integers. Use a nullable type, or else objects.
+        if isinstance(values.dtype, pd.SparseDtype):
+            values = values.sparse.to_dense()
+        values = values.convert_dtypes()
+        donated = values.reindex(donor_positions)
+        if donated.dtype != values.dtype:
+            donated = values.astype(object).reindex(donor_positions)
+    donated.index = data_rec.index
+    return donated

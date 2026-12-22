@@ -1,12 +1,23 @@
 """Multiple Imputation (MI) for statistical matching."""
 
+from functools import partial
 from typing import Callable, Dict, List, Optional, Union
 import numpy as np
 import pandas as pd
 from scipy import stats
+from scipy.spatial.distance import cdist
 
-from .nnd_hotdeck import nnd_hotdeck
+from ._ids import class_blocks, match_ids, rows_by_class
+from ._random import resolve_rng
 from .create_fused import create_fused
+from .nnd_hotdeck import (
+    _METRICS,
+    _between_complete_records,
+    _distance_matrix,
+    _fill_missing,
+    _weight_vector,
+    nnd_hotdeck,
+)
 
 
 def mi_nnd_hotdeck(
@@ -40,18 +51,21 @@ def mi_nnd_hotdeck(
     don_class : Optional[str], default=None
         Variable name defining donation classes.
     dist_fun : str, default="euclidean"
-        Distance function to use.
+        Distance function to use: one of nnd_hotdeck's. With method="noise",
+        any other metric that SciPy's ``cdist`` knows by name also works.
     method : str, default="bootstrap"
         Method for introducing variation:
         - "bootstrap": Bootstrap resample donors for each imputation
         - "noise": Add noise to distances before matching
     noise_scale : float, default=0.1
-        Scale of noise to add (relative to distance standard deviation).
+        Scale of noise to add, relative to the standard deviation of the
+        distances (within each donation class, with ``don_class``).
         Only used when method="noise".
     seed : Optional[int], default=None
         Random seed for reproducibility.
     **kwargs
-        Additional arguments passed to nnd_hotdeck.
+        Additional arguments passed to nnd_hotdeck, with method="bootstrap"
+        only. Donor weights are resampled along with their donors.
 
     Returns
     -------
@@ -62,7 +76,7 @@ def mi_nnd_hotdeck(
     --------
     >>> import pandas as pd
     >>> import numpy as np
-    >>> from statmatch import mi_nnd_hotdeck
+    >>> from statmatch.mi_matching import mi_nnd_hotdeck
     >>>
     >>> donor = pd.DataFrame({
     ...     'x1': [1.0, 2.0, 3.0, 4.0, 5.0],
@@ -80,6 +94,14 @@ def mi_nnd_hotdeck(
     """
     if seed is not None:
         np.random.seed(seed)
+
+    if method == "noise" and kwargs:
+        raise ValueError(
+            f"method='noise' doesn't use nnd_hotdeck's arguments {sorted(kwargs)}"
+        )
+    if kwargs.get("random_state") is not None:
+        # One stream for all m matches, not the same draws m times.
+        kwargs["random_state"] = resolve_rng(kwargs["random_state"])
 
     results = []
 
@@ -127,11 +149,8 @@ def _mi_bootstrap_match(
     if don_class is not None:
         # Bootstrap within each donation class
         bootstrap_indices = []
-        classes = data_don[don_class].unique()
 
-        for cls in classes:
-            cls_mask = data_don[don_class] == cls
-            cls_indices = np.where(cls_mask)[0]
+        for cls_indices in rows_by_class(data_don[don_class]).values():
             n_cls = len(cls_indices)
             # Bootstrap resample within class
             resampled = np.random.choice(cls_indices, size=n_cls, replace=True)
@@ -144,8 +163,12 @@ def _mi_bootstrap_match(
         # Simple bootstrap of all donors
         bootstrap_indices = np.random.choice(n_don, size=n_don, replace=True)
 
-    # Create bootstrap sample of donors
+    # Create bootstrap sample of donors, each with its own weight
     data_don_boot = data_don.iloc[bootstrap_indices].reset_index(drop=True)
+    for name in ("don_weights", "w_don"):
+        if kwargs.get(name) is not None:
+            weights = _weight_vector(kwargs[name], n_don, name)
+            kwargs[name] = weights[bootstrap_indices]
 
     # Perform matching on bootstrap sample
     result = nnd_hotdeck(
@@ -182,72 +205,44 @@ def _mi_noise_match(
     **kwargs,
 ) -> Dict[str, Union[np.ndarray, pd.DataFrame]]:
     """Perform matching with noise added to distances."""
-    from scipy.spatial.distance import cdist
-
     n_rec = len(data_rec)
-    n_don = len(data_don)
 
     # Prepare matching data
-    rec_data = data_rec[match_vars].values
-    don_data = data_don[match_vars].values
+    rec_data, don_data = _fill_missing(
+        data_rec[match_vars].to_numpy(dtype=float),
+        data_don[match_vars].to_numpy(dtype=float),
+    )
 
-    # Initialize results
     donor_indices = np.zeros(n_rec, dtype=int)
     distances = np.zeros(n_rec)
 
-    if don_class:
-        rec_classes = data_rec[don_class].values
-        don_classes = data_don[don_class].values
-
-        for i in range(n_rec):
-            cls = rec_classes[i]
-            don_mask = don_classes == cls
-
-            if not np.any(don_mask):
-                raise ValueError(f"No donors found for class '{cls}'")
-
-            rec_data_i = rec_data[i : i + 1]
-            don_data_cls = don_data[don_mask]
-
-            # Compute distances
-            if dist_fun.lower() == "manhattan":
-                dist_vec = cdist(rec_data_i, don_data_cls, "cityblock")[0]
-            else:
-                dist_vec = cdist(rec_data_i, don_data_cls, dist_fun.lower())[0]
-
-            # Add noise to distances
-            noise = np.random.normal(0, noise_scale * np.std(dist_vec), len(dist_vec))
-            dist_vec_noisy = np.maximum(0, dist_vec + noise)
-
-            # Find best match with noisy distances
-            best_local = np.argmin(dist_vec_noisy)
-            don_idx_global = np.where(don_mask)[0]
-            donor_indices[i] = don_idx_global[best_local]
-            distances[i] = dist_vec[best_local]  # Report actual distance
-    else:
-        # Compute full distance matrix
-        if dist_fun.lower() == "manhattan":
-            dist_matrix = cdist(rec_data, don_data, "cityblock")
+    for _, rec_idx, don_idx in class_blocks(data_rec, data_don, don_class):
+        x_rec, x_don = rec_data[rec_idx], don_data[don_idx]
+        if dist_fun.lower() in _METRICS:
+            dist_matrix = _distance_matrix(x_rec, x_don, dist_fun)
         else:
-            dist_matrix = cdist(rec_data, don_data, dist_fun.lower())
+            metric = partial(cdist, metric=dist_fun)
+            dist_matrix = _between_complete_records(x_rec, x_don, metric)
+        if np.isnan(dist_matrix).any():
+            raise ValueError(
+                "Matching variables must not hold infinite values, or be missing "
+                "in every record"
+            )
 
-        # Add noise to distances
-        noise = np.random.normal(
-            0, noise_scale * np.std(dist_matrix), dist_matrix.shape
-        )
-        dist_matrix_noisy = np.maximum(0, dist_matrix + noise)
+        # Add noise to distances. Scaling by the largest first keeps their
+        # standard deviation from overflowing.
+        largest = np.abs(dist_matrix).max() or 1.0
+        sd = np.std(dist_matrix / largest) * largest
+        noise = np.random.normal(0, noise_scale * sd, dist_matrix.shape)
+        noisy = np.maximum(0, dist_matrix + noise)
 
-        # Find best matches
-        donor_indices = np.argmin(dist_matrix_noisy, axis=1)
-        distances = dist_matrix[np.arange(n_rec), donor_indices]
-
-    # Create results
-    mtc_ids = pd.DataFrame(
-        {"rec.id": data_rec.index, "don.id": data_don.index[donor_indices]}
-    )
+        # Find best matches, and report their actual distances
+        best = np.argmin(noisy, axis=1)
+        donor_indices[rec_idx] = don_idx[best]
+        distances[rec_idx] = dist_matrix[np.arange(len(rec_idx)), best]
 
     return {
-        "mtc.ids": mtc_ids,
+        "mtc.ids": match_ids(data_rec, data_don, donor_indices),
         "noad.index": donor_indices,
         "dist.rd": distances,
     }

@@ -8,8 +8,9 @@ and tests for the Conditional Independence Assumption (CIA).
 from typing import Dict, List, Optional, Union
 import numpy as np
 import pandas as pd
-from scipy.spatial.distance import cdist
 from scipy.stats import pearsonr
+
+from statmatch.nnd_hotdeck import _distance_matrix, _smallest_distances
 
 
 def bayesian_match(
@@ -96,7 +97,7 @@ def bayesian_match(
     don_data = data_don[match_vars].values.astype(float)
 
     # Compute distance matrix
-    dist_matrix = _compute_distances(rec_data, don_data, dist_fun)
+    dist_matrix = _distance_matrix(rec_data, don_data, dist_fun)
 
     # Compute donor weights based on prior
     weights = _compute_donor_weights(dist_matrix, prior, k_neighbors)
@@ -309,36 +310,6 @@ def cia_posterior_test(
     return cia_holds_count / n_samples
 
 
-def _compute_distances(
-    rec_data: np.ndarray,
-    don_data: np.ndarray,
-    dist_fun: str,
-) -> np.ndarray:
-    """Compute distance matrix between recipients and donors."""
-    if dist_fun.lower() == "manhattan":
-        return cdist(rec_data, don_data, metric="cityblock")
-    elif dist_fun.lower() in ["euclidean", "chebyshev", "cosine"]:
-        return cdist(rec_data, don_data, metric=dist_fun.lower())
-    elif dist_fun.lower() == "mahalanobis":
-        combined = np.vstack([rec_data, don_data])
-        cov = np.cov(combined.T)
-        cov += np.eye(cov.shape[0]) * 1e-6
-        inv_cov = np.linalg.inv(cov)
-
-        n_rec = rec_data.shape[0]
-        n_don = don_data.shape[0]
-        dist_matrix = np.zeros((n_rec, n_don))
-
-        for i in range(n_rec):
-            for j in range(n_don):
-                diff = rec_data[i] - don_data[j]
-                dist_matrix[i, j] = np.sqrt(diff @ inv_cov @ diff)
-
-        return dist_matrix
-    else:
-        return cdist(rec_data, don_data, metric="euclidean")
-
-
 def _compute_donor_weights(
     dist_matrix: np.ndarray,
     prior: str,
@@ -363,6 +334,11 @@ def _compute_donor_weights(
     """
     n_rec, n_don = dist_matrix.shape
 
+    if prior != "uniform" or k_neighbors is not None:
+        # Where distance matters, a donor without one gets no weight.
+        _smallest_distances(dist_matrix)  # raises if a recipient has no distance
+        dist_matrix = np.where(np.isnan(dist_matrix), np.inf, dist_matrix)
+
     if prior == "uniform":
         # Equal weights for all donors
         weights = np.ones((n_rec, n_don)) / n_don
@@ -373,6 +349,7 @@ def _compute_donor_weights(
                 sorted_idx = np.argsort(dist_matrix[i])
                 mask = np.zeros(n_don)
                 mask[sorted_idx[:k_neighbors]] = 1
+                mask[np.isinf(dist_matrix[i])] = 0
                 weights[i] *= mask
                 weights[i] /= weights[i].sum()
 
@@ -380,11 +357,13 @@ def _compute_donor_weights(
         # Inverse distance weighting with softmax-like normalization
         # Use exponential kernel: w_ij = exp(-d_ij / scale)
         # Scale by median distance for numerical stability
-        scale = np.median(dist_matrix[dist_matrix > 0])
-        if scale == 0:
-            scale = 1.0
+        positive = dist_matrix[(dist_matrix > 0) & np.isfinite(dist_matrix)]
+        scale = np.median(positive) if positive.size else 1.0
 
-        weights = np.exp(-dist_matrix / scale)
+        # Weigh by how much farther than the nearest donor each one is. The factor
+        # that leaves out cancels below, and without it all weights could vanish.
+        nearest = dist_matrix.min(axis=1, keepdims=True)
+        weights = np.exp(-(dist_matrix - nearest) / scale)
 
         if k_neighbors is not None:
             # Zero out non-neighbors
