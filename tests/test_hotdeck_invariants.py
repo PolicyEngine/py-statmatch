@@ -449,6 +449,7 @@ def test_infinite_values_stay_out_of_the_column_means():
     with pytest.warns(UserWarning, match="column means"):
         out = nnd_hotdeck(rec, don, ["x"])
     assert out["noad.index"].tolist() == [2, 2]
+    assert out["dist.rd"].tolist() == [0, 1]  # the mean of 1, 3 and 2 is 2
 
 
 @pytest.mark.parametrize("bad", [np.nan, np.inf])
