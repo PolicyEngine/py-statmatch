@@ -11,8 +11,8 @@ from statmatch.nnd_hotdeck import (
     _METRICS,
     _between_complete_records,
     _distance_matrix,
+    _scale_columns,
     _smallest_distances,
-    _to_unit_scale,
     _weight_vector,
 )
 
@@ -202,7 +202,7 @@ def _compute_distances(
 def _gower(rec_data: np.ndarray, don_data: np.ndarray) -> np.ndarray:
     """Simplified Gower distance for numeric data."""
     # Normalize each variable to a range of 1
-    data = _to_unit_scale(np.vstack([rec_data, don_data]), axis=0)
+    data = np.vstack(_scale_columns(rec_data, don_data))
     ranges = np.ptp(data, axis=0)
     ranges[ranges == 0] = 1  # Avoid division by zero
     data = data / ranges

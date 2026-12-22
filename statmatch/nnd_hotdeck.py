@@ -202,10 +202,7 @@ def nnd_hotdeck(
     rec_data, don_data = _fill_missing(rec_data, don_data)
 
     if _use_standardization(standardize, rec_weights, don_weights):
-        both = _to_unit_scale(np.vstack([rec_data, don_data]), axis=0)
-        rec_data, don_data = _weighted_standardize(
-            both[:n_rec], both[n_rec:], rec_weights, don_weights
-        )
+        rec_data, don_data = _standardize(rec_data, don_data, rec_weights, don_weights)
     elif constrained and weighted and tie_break == "random":
         warnings.warn(
             "don_weights has no effect on constrained matching without standardize.",
@@ -289,7 +286,9 @@ def _fill_missing(rec_data, don_data):
         UserWarning,
         stacklevel=3,
     )
-    col_means = np.nanmean(np.vstack([rec_data, don_data]), axis=0)
+    both = np.vstack([rec_data, don_data])
+    both[np.isinf(both)] = np.nan  # an infinite value has no part in the means
+    col_means = np.nanmean(both, axis=0)
     # Fill row-major copies, as 0.1.0 did: the memory order sets how NumPy
     # rounds the sums in _weighted_standardize, which can decide near-ties.
     rec_data, don_data = rec_data.copy(), don_data.copy()
@@ -306,6 +305,27 @@ def _use_standardization(standardize, rec_weights, don_weights) -> bool:
             don_weights, don_weights[0]
         )
     return bool(standardize)
+
+
+def _standardize(rec_data, don_data, rec_weights, don_weights):
+    """
+    Standardize the records without infinite values, and set the others to NaN.
+
+    An infinite value would make its column's mean infinite, and so leave every
+    record undefined.
+    """
+    rec_ok = np.isfinite(rec_data).all(axis=1)
+    don_ok = np.isfinite(don_data).all(axis=1)
+    if rec_ok.all() and don_ok.all():
+        return _weighted_standardize(
+            *_scale_columns(rec_data, don_data), rec_weights, don_weights
+        )
+    rec_std, don_std = np.full_like(rec_data, np.nan), np.full_like(don_data, np.nan)
+    if rec_ok.any() and don_ok.any():
+        rec_std[rec_ok], don_std[don_ok] = _standardize(
+            rec_data[rec_ok], don_data[don_ok], rec_weights[rec_ok], don_weights[don_ok]
+        )
+    return rec_std, don_std
 
 
 def _distance_matrix(rec_data, don_data, dist_fun) -> np.ndarray:
@@ -345,28 +365,35 @@ def _between_complete_records(rec_data, don_data, metric) -> np.ndarray:
     return dist
 
 
-def _to_unit_scale(data, axis) -> np.ndarray:
+def _exponents(data, **axis) -> np.ndarray:
     """
-    Divide columns (axis 0), rows (axis 1) or all data (None) to at most 1 in size.
+    Powers of two that bring rows, columns or all data to at most 1 in size.
 
-    It divides by powers of two, which changes no digit of the data. A distance
-    computed from the result is the same, but its squares can't overflow or vanish.
+    Dividing by them changes no digit of the data. Distances computed from the
+    result are the same, but their squares can't overflow or vanish.
     """
-    size = np.abs(np.where(np.isfinite(data), data, 0)).max(axis=axis, keepdims=True)
-    return np.ldexp(data, -np.frexp(size)[1])
+    return np.frexp(np.abs(data).max(initial=0, **axis))[1]
+
+
+def _scale_columns(rec_data, don_data) -> tuple[np.ndarray, np.ndarray]:
+    """Divide each column by a power of two, the same one in both data sets."""
+    exponents = _exponents(np.vstack([rec_data, don_data]), axis=0)
+    # One array at a time, which keeps each one's memory order (see _fill_missing).
+    return np.ldexp(rec_data, -exponents), np.ldexp(don_data, -exponents)
 
 
 def _length(rec_data, don_data, metric) -> np.ndarray:
     """Distances that scale with the data: Euclidean, Manhattan and minimax."""
-    size = max(np.abs(rec_data).max(), np.abs(don_data).max())
-    exponent = np.frexp(size)[1]
+    exponent = _exponents(np.vstack([rec_data, don_data]))
     rec_data, don_data = (np.ldexp(x, -exponent) for x in (rec_data, don_data))
     return np.ldexp(cdist(rec_data, don_data, metric=metric), exponent)
 
 
 def _cosine(rec_data, don_data) -> np.ndarray:
     """Cosine distances. As in R, an all-zero record is at 1 from any other."""
-    rec_data, don_data = (_to_unit_scale(x, axis=1) for x in (rec_data, don_data))
+    rec_data, don_data = (
+        np.ldexp(x, -_exponents(x, axis=1, keepdims=True)) for x in (rec_data, don_data)
+    )
     dist = cdist(rec_data, don_data, metric="cosine")
     zero_rec = ~rec_data.any(axis=1)
     zero_don = ~don_data.any(axis=1)
@@ -384,7 +411,7 @@ def _mahalanobis(rec_data, don_data) -> np.ndarray:
     nearly collinear, and scales every variable first, so units don't matter.
     A constant variable adds nothing to any distance, and is left out.
     """
-    data = _to_unit_scale(np.vstack([rec_data, don_data]), axis=0)
+    data = np.vstack(_scale_columns(rec_data, don_data))
     data = data[:, np.ptp(data, axis=0) > 0]
     rec_data, don_data = data[: len(rec_data)], data[len(rec_data) :]
     squared = np.zeros((len(rec_data), len(don_data)))

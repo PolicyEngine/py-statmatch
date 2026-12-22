@@ -28,7 +28,8 @@
     - mixed_mtc no longer reseeds NumPy's global generator.
     - The versioning workflow computes the version from every changelog bump instead of reading the first entry's version.
     - Missing matching values now warn when they are replaced by column means; w_don and w_rec map to don_weights and rec_weights with a deprecation warning; cut_don raises NotImplementedError instead of being ignored.
-    - nnd_hotdeck and rand_hotdeck never choose a donor with an infinite matching value, and rand_hotdeck never one with a missing value, whatever the distance. Such a donor no longer spoils Mahalanobis or Gower distances for the others.
+    - nnd_hotdeck and rand_hotdeck never choose a donor with an infinite matching value, and rand_hotdeck never one with a missing value, whatever the distance. Such a donor no longer spoils Mahalanobis or Gower distances, standardization or column means for the others.
+    - bayesian_match gives no weight to a donor with a missing or infinite matching value when it uses distances (prior="distance_weighted", or k_neighbors). It raised an error or could give such a donor weight. prior="distance_weighted" also works when every distance is zero.
     - The cosine distance from an all-zero record to any other is 1, as in R, instead of undefined.
     - Very large or small matching variables no longer make donors look tied when their squares overflow or vanish.
     - Donation classes are compared exactly, so large integers no longer match a neighbouring class when some donors' class is missing.

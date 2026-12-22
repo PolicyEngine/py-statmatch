@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import pearsonr
 
-from statmatch.nnd_hotdeck import _distance_matrix
+from statmatch.nnd_hotdeck import _distance_matrix, _smallest_distances
 
 
 def bayesian_match(
@@ -334,6 +334,11 @@ def _compute_donor_weights(
     """
     n_rec, n_don = dist_matrix.shape
 
+    if prior != "uniform" or k_neighbors is not None:
+        # Where distance matters, a donor without one gets no weight.
+        _smallest_distances(dist_matrix)  # raises if a recipient has no distance
+        dist_matrix = np.where(np.isnan(dist_matrix), np.inf, dist_matrix)
+
     if prior == "uniform":
         # Equal weights for all donors
         weights = np.ones((n_rec, n_don)) / n_don
@@ -344,6 +349,7 @@ def _compute_donor_weights(
                 sorted_idx = np.argsort(dist_matrix[i])
                 mask = np.zeros(n_don)
                 mask[sorted_idx[:k_neighbors]] = 1
+                mask[np.isinf(dist_matrix[i])] = 0
                 weights[i] *= mask
                 weights[i] /= weights[i].sum()
 
@@ -351,9 +357,8 @@ def _compute_donor_weights(
         # Inverse distance weighting with softmax-like normalization
         # Use exponential kernel: w_ij = exp(-d_ij / scale)
         # Scale by median distance for numerical stability
-        scale = np.median(dist_matrix[dist_matrix > 0])
-        if scale == 0:
-            scale = 1.0
+        positive = dist_matrix[(dist_matrix > 0) & np.isfinite(dist_matrix)]
+        scale = np.median(positive) if positive.size else 1.0
 
         weights = np.exp(-dist_matrix / scale)
 

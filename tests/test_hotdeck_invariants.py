@@ -412,11 +412,59 @@ def test_incomplete_donors_change_nothing(dist_fun, don_class, bad):
         pd.testing.assert_frame_equal(a["mtc.ids"], b["mtc.ids"])
         pd.testing.assert_frame_equal(a["sum.dist"], b["sum.dist"])
         np.testing.assert_array_equal(a["noad"], b["noad"])
-    if dist_fun != "gower" and not np.isnan(bad):  # nnd_hotdeck fills in NaN
-        kw = dict(dist_fun=dist_fun, don_class=don_class)
-        a, b = (nnd_hotdeck(rec, d, ["x", "y"], **kw) for d in (mixed, complete))
-        pd.testing.assert_frame_equal(a["mtc.ids"], b["mtc.ids"])
-        np.testing.assert_array_equal(a["dist.rd"], b["dist.rd"])
+    if dist_fun == "gower" or np.isnan(bad):  # nnd_hotdeck fills in NaN
+        return
+    for standardize in (False, True, "if_weighted"):
+        for constr_alg in (None, "hungarian"):
+            a, b = (
+                nnd_hotdeck(
+                    rec,
+                    d,
+                    ["x", "y"],
+                    dist_fun=dist_fun,
+                    don_class=don_class,
+                    don_weights=1 + d.index % 5,
+                    standardize=standardize,
+                    constr_alg=constr_alg,
+                    random_state=0,
+                )
+                for d in (mixed, complete)
+            )
+            pd.testing.assert_frame_equal(a["mtc.ids"], b["mtc.ids"])
+            np.testing.assert_allclose(a["dist.rd"], b["dist.rd"], rtol=1e-12)
+
+
+@pytest.mark.parametrize("cut_don, k", [("rot", None), ("span", 1 / 3)])
+def test_shares_of_donors_count_incomplete_ones(cut_don, k):
+    """As in R, both rules set their number from all 9 donors, not the 4 usable."""
+    rec = pd.DataFrame({"x": [0.0]})
+    don = pd.DataFrame({"x": [np.nan] * 5 + [4.0, 3.0, 2.0, 1.0]})
+    kw = dict(cut_don=cut_don, k=k, random_state=0)
+    assert rand_hotdeck(rec, don, match_vars=["x"], **kw)["noad"].tolist() == [3]
+
+
+def test_infinite_values_stay_out_of_the_column_means():
+    rec = pd.DataFrame({"x": [np.nan, 1.0]})
+    don = pd.DataFrame({"x": [np.inf, 3.0, 2.0]})
+    with pytest.warns(UserWarning, match="column means"):
+        out = nnd_hotdeck(rec, don, ["x"])
+    assert out["noad.index"].tolist() == [2, 2]
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+@pytest.mark.parametrize("prior, k", [("uniform", 3), ("distance_weighted", None)])
+def test_bayesian_match_gives_incomplete_donors_no_weight(prior, k, bad):
+    rec = pd.DataFrame({"x": [1.0, 2.0]})
+    don = pd.DataFrame({"x": [bad, 2.0, 1.0], "z": [9.0, 2.0, 1.0]})
+    kw = dict(prior=prior, k_neighbors=k, n_samples=5)
+    a, b = (bayesian_match(rec, d, ["x"], "z", **kw) for d in (don, don.iloc[1:]))
+    assert (a["donor_weights"][:, 0] == 0).all()
+    np.testing.assert_allclose(a["donor_weights"][:, 1:], b["donor_weights"])
+    with pytest.raises(ValueError, match="no donor at a defined distance"):
+        bayesian_match(don, don.iloc[:1], ["x"], "z", **kw)
+    same = pd.DataFrame({"x": [1.0, 1.0], "z": [1.0, 2.0]})
+    out = bayesian_match(same, same, ["x"], "z", prior="distance_weighted")
+    np.testing.assert_allclose(out["donor_weights"], 0.5)
 
 
 @pytest.mark.parametrize("dist_fun", METRICS)
