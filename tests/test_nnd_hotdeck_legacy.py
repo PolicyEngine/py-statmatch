@@ -183,6 +183,13 @@ EXCEPTIONS = {
         ([1], [0.04992675781250001]),
         ([0], [0.04998779296875]),
     ),
+    "missing everywhere": (
+        _x([1], y=NAN),
+        _x([2, 1], y=NAN),
+        dict(dist_fun="minimax"),
+        ([1], [0]),
+        "missing in every record",
+    ),
     "all-zero record": (
         _x([1]),
         _x([0, 1]),

@@ -112,13 +112,11 @@ def rank_nnd_hotdeck(
     distances = np.zeros(n_rec)
     noad = np.zeros(n_rec, dtype=int)
 
-    # Double precision whatever the column's type, so that a sum of weights
-    # doesn't lose the small ones and create ties
     w_rec, w_don = np.ones(n_rec), np.ones(n_don)
     if weight_rec is not None:
-        w_rec = _weight_vector(data_rec[weight_rec], n_rec, weight_rec)
+        w_rec = _exact_weights(data_rec[weight_rec])
     if weight_don is not None:
-        w_don = _weight_vector(data_don[weight_don], n_don, weight_don)
+        w_don = _exact_weights(data_don[weight_don])
 
     for label, rec_idx, don_idx in class_blocks(
         data_rec, data_don, don_class, in_order=True
@@ -126,8 +124,8 @@ def rank_nnd_hotdeck(
         if keep_t and don_class is not None:
             print(f"Processing donation class: {label}")
         local, distances[rec_idx], noad[rec_idx] = _rank_nnd_match(
-            x_rec.iloc[rec_idx].to_numpy(),
-            x_don.iloc[don_idx].to_numpy(),
+            _sortable(x_rec.iloc[rec_idx]),
+            _sortable(x_don.iloc[don_idx]),
             w_rec[rec_idx],
             w_don[don_idx],
             constrained,
@@ -144,6 +142,26 @@ def rank_nnd_hotdeck(
     }
 
     return results
+
+
+def _exact_weights(column: pd.Series) -> np.ndarray:
+    """
+    Weights in a type whose sums don't lose the small ones and create ties.
+
+    Whole numbers become Python integers, which add up exactly. Others become
+    double-precision floats, also when the column is narrower.
+    """
+    weights = _weight_vector(column, len(column), column.name)
+    if (weights == np.floor(weights)).all():
+        return np.array([int(w) for w in column], dtype=object)
+    return weights
+
+
+def _sortable(column: pd.Series) -> np.ndarray:
+    """Values that sort as the column does: categories go by their order."""
+    if isinstance(column.dtype, pd.CategoricalDtype):
+        return column.cat.codes.to_numpy()
+    return column.to_numpy()
 
 
 def _weighted_ecdf(x: np.ndarray, w: Optional[np.ndarray] = None) -> np.ndarray:
@@ -178,7 +196,7 @@ def _weighted_ecdf(x: np.ndarray, w: Optional[np.ndarray] = None) -> np.ndarray:
         raise ValueError("Weights must not all be zero")
 
     # ECDF values at sorted positions
-    ecdf_sorted = cum_weights / total_weight
+    ecdf_sorted = (cum_weights / total_weight).astype(float)
 
     # Handle ties: all tied values get the same (maximum) ECDF value
     # Work backwards to assign max ECDF to ties

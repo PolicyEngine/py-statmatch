@@ -1,14 +1,18 @@
 """Multiple Imputation (MI) for statistical matching."""
 
+from functools import partial
 from typing import Callable, Dict, List, Optional, Union
 import numpy as np
 import pandas as pd
 from scipy import stats
+from scipy.spatial.distance import cdist
 
 from ._ids import class_blocks, match_ids, rows_by_class
 from ._random import resolve_rng
 from .create_fused import create_fused
 from .nnd_hotdeck import (
+    _METRICS,
+    _between_complete_records,
     _distance_matrix,
     _fill_missing,
     _weight_vector,
@@ -47,7 +51,8 @@ def mi_nnd_hotdeck(
     don_class : Optional[str], default=None
         Variable name defining donation classes.
     dist_fun : str, default="euclidean"
-        Distance function to use.
+        Distance function to use: one of nnd_hotdeck's. With method="noise",
+        any other metric that SciPy's ``cdist`` knows by name also works.
     method : str, default="bootstrap"
         Method for introducing variation:
         - "bootstrap": Bootstrap resample donors for each imputation
@@ -212,13 +217,21 @@ def _mi_noise_match(
     distances = np.zeros(n_rec)
 
     for _, rec_idx, don_idx in class_blocks(data_rec, data_don, don_class):
-        dist_matrix = _distance_matrix(rec_data[rec_idx], don_data[don_idx], dist_fun)
+        x_rec, x_don = rec_data[rec_idx], don_data[don_idx]
+        if dist_fun.lower() in _METRICS:
+            dist_matrix = _distance_matrix(x_rec, x_don, dist_fun)
+        else:
+            metric = partial(cdist, metric=dist_fun)
+            dist_matrix = _between_complete_records(x_rec, x_don, metric)
         if np.isnan(dist_matrix).any():
-            raise ValueError("Matching variables must not hold infinite values")
+            raise ValueError(
+                "Matching variables must not hold infinite values, or be missing "
+                "in every record"
+            )
 
         # Add noise to distances. Scaling by the largest first keeps their
         # standard deviation from overflowing.
-        largest = dist_matrix.max() or 1.0
+        largest = np.abs(dist_matrix).max() or 1.0
         sd = np.std(dist_matrix / largest) * largest
         noise = np.random.normal(0, noise_scale * sd, dist_matrix.shape)
         noisy = np.maximum(0, dist_matrix + noise)

@@ -6,9 +6,10 @@ this runs without R. ``run_statmatch.R`` there re-records it.
 R draws donors at random among ties, so donors are compared only where one donor
 is nearest. Distances, donor-subset statistics, constrained totals and fused
 values don't depend on the draw, and are always compared. So are tie counts,
-except with cosine and Mahalanobis distance: rounding splits some of their ties,
-and not the same ones in R. For those two, the donors within 1e-9 of the
-nearest are counted separately, and both tie counts must lie within that number.
+except with cosine and Mahalanobis distance, where rounding can split a tie, and
+not the same one in R. For those two, the donors within 1e-9 of the nearest are
+counted separately. py-statmatch must count exactly those with Mahalanobis
+distance, and otherwise no tie count may be larger.
 """
 
 from pathlib import Path
@@ -78,7 +79,9 @@ def test_matches_r(call, by_class):
                 frames = (f[[*match_vars, "g"]] for f in (rec, don))
                 near = _near_ties(*frames, by_class, option)
                 assert (r["noad"].to_numpy() <= near).all()
-                assert (out["noad"] <= near).all()
+                if option == "Mahalanobis":
+                    np.testing.assert_array_equal(out["noad"], near)
+                assert (1 <= out["noad"]).all() and (out["noad"] <= near).all()
             else:
                 np.testing.assert_array_equal(out["noad"], near)
             one = near == 1

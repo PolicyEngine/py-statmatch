@@ -150,12 +150,12 @@ print(summary)  # estimate, std_error, ci_lower, ci_upper
 ```python
 from statmatch.propensity_matching import propensity_hotdeck
 
-result = propensity_hotdeck(
+propensity_result = propensity_hotdeck(
     data_rec=recipients,
     data_don=donors,
     match_vars=["age", "income"],
     estimator="gbm",  # or 'random_forest', 'neural_net', 'logistic'
-    caliper=0.1,  # optional: max propensity score distance
+    caliper=0.1,  # optional: recipients with no donor this close get none
 )
 ```
 

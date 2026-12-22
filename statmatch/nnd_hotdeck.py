@@ -20,6 +20,9 @@ _CONSTR_ALGS = ("hungarian", "lpsolve")
 # collinear. R stops at about the same point, where its covariance matrix is
 # singular to double precision.
 _COLLINEAR = np.sqrt(np.finfo(float).eps)
+# Powers of two, about 1e120 and 1e-120, beyond which squares can overflow or
+# vanish.
+_EXTREME = 400
 _METRICS = {
     "euclidean": "euclidean",
     "manhattan": "cityblock",
@@ -201,8 +204,31 @@ def nnd_hotdeck(
     don_data = data_don[match_vars].to_numpy(dtype=float)
     rec_data, don_data = _fill_missing(rec_data, don_data)
 
+    unusable = ~np.isfinite(rec_data).all(axis=1)
+    if unusable.any():
+        raise ValueError(
+            f"{unusable.sum()} recipients have no donor at a defined distance: a "
+            "matching variable is infinite, or missing in every record."
+        )
+    # Leave out donors with an infinite value before anything is computed, so
+    # that no scaling, weight or choice can depend on them.
+    usable = np.flatnonzero(np.isfinite(don_data).all(axis=1))
+    if len(usable) < n_don:
+        if not len(usable):
+            raise ValueError("Every donor has an infinite matching value.")
+        data_don = data_don.iloc[usable]
+        don_data, don_weights = don_data[usable], don_weights[usable]
+
     if _use_standardization(standardize, rec_weights, don_weights):
-        rec_data, don_data = _standardize(rec_data, don_data, rec_weights, don_weights)
+        with np.errstate(all="ignore"):
+            rec_data, don_data = _standardize(
+                rec_data, don_data, rec_weights, don_weights
+            )
+        if not (np.isfinite(rec_data).all() and np.isfinite(don_data).all()):
+            raise ValueError(
+                "The matching variables can't be standardized: every weight is zero, "
+                "or a value is too far from the others to represent."
+            )
     elif constrained and weighted and tie_break == "random":
         warnings.warn(
             "don_weights has no effect on constrained matching without standardize.",
@@ -238,6 +264,7 @@ def nnd_hotdeck(
     mtc_ids = pd.DataFrame(
         {"rec.id": data_rec.index, "don.id": data_don.index[donor_indices]}
     )
+    donor_indices = usable[donor_indices]
 
     results = {
         "mtc.ids": mtc_ids,
@@ -287,7 +314,7 @@ def _fill_missing(rec_data, don_data):
         stacklevel=3,
     )
     both = np.vstack([rec_data, don_data])
-    both[np.isinf(both)] = np.nan  # an infinite value has no part in the means
+    both[np.isinf(both).any(axis=1)] = np.nan  # these records can't be matched
     col_means = np.nanmean(both, axis=0)
     # Fill row-major copies, as 0.1.0 did: the memory order sets how NumPy
     # rounds the sums in _weighted_standardize, which can decide near-ties.
@@ -309,31 +336,28 @@ def _use_standardization(standardize, rec_weights, don_weights) -> bool:
 
 def _standardize(rec_data, don_data, rec_weights, don_weights):
     """
-    Standardize the records without infinite values, and set the others to NaN.
+    ``_weighted_standardize``, also where squares would overflow or vanish.
 
-    An infinite value would make its column's mean infinite, and so leave every
-    record undefined.
+    A variable that large or small is first divided by a power of two, which
+    changes no digit. Records of weight zero have no part in the mean, standard
+    deviation or power, however far out they are. Every other result is the
+    same to the last bit.
     """
-    rec_ok = np.isfinite(rec_data).all(axis=1)
-    don_ok = np.isfinite(don_data).all(axis=1)
-    if rec_ok.all() and don_ok.all():
-        # Rescale only the columns whose squares could overflow or vanish: one
-        # where only records of weight zero differ is compared in its own units.
-        # Rescaling each array separately keeps its memory order (_fill_missing).
-        exponents = _exponents(np.vstack([rec_data, don_data]), axis=0)
-        exponents[np.abs(exponents) < 400] = 0
-        return _weighted_standardize(
-            np.ldexp(rec_data, -exponents),
-            np.ldexp(don_data, -exponents),
-            rec_weights,
-            don_weights,
-        )
-    rec_std, don_std = np.full_like(rec_data, np.nan), np.full_like(don_data, np.nan)
-    if rec_ok.any() and don_ok.any():
-        rec_std[rec_ok], don_std[don_ok] = _standardize(
-            rec_data[rec_ok], don_data[don_ok], rec_weights[rec_ok], don_weights[don_ok]
-        )
-    return rec_std, don_std
+    counted = []
+    for data, weights in ((rec_data, rec_weights), (don_data, don_weights)):
+        # Keep the memory order: it sets how NumPy rounds sums (_fill_missing).
+        data = data.copy(order="K")
+        data[weights == 0] = 0
+        counted.append(data)
+    exponents = _exponents(np.vstack(counted), axis=0)
+    exponents[np.abs(exponents) < _EXTREME] = 0
+    exponents = np.maximum(exponents, -1000)  # 2**1000 is a number, 2**1074 isn't
+
+    counted = (np.ldexp(data, -exponents) for data in counted)
+    mean, std = _weighted_mean_std(*counted, rec_weights, don_weights)
+    # A variable without spread keeps its own units.
+    std = np.where(std == 0, np.ldexp(1.0, -exponents), std)
+    return tuple((np.ldexp(x, -exponents) - mean) / std for x in (rec_data, don_data))
 
 
 def _distance_matrix(rec_data, don_data, dist_fun) -> np.ndarray:
@@ -341,9 +365,11 @@ def _distance_matrix(rec_data, don_data, dist_fun) -> np.ndarray:
     name = dist_fun.lower()
     if name not in _METRICS:
         raise ValueError(f"dist_fun must be one of {tuple(_METRICS)}, got {dist_fun!r}")
-    metric = {"mahalanobis": _mahalanobis, "cosine": _cosine}.get(
-        name, partial(_length, metric=_METRICS[name])
-    )
+    metric = {
+        "euclidean": _euclidean,
+        "mahalanobis": _mahalanobis,
+        "cosine": _cosine,
+    }.get(name, partial(cdist, metric=_METRICS[name]))
     return _between_complete_records(rec_data, don_data, metric)
 
 
@@ -368,14 +394,15 @@ def _between_complete_records(rec_data, don_data, metric) -> np.ndarray:
         dist = metric(rec_data, don_data)
     if not np.isfinite(dist).all():
         raise ValueError(
-            "Some distances are too large to represent. Rescale the matching variables."
+            "Some distances are undefined or too large to represent. Rescale the "
+            "matching variables, or use another dist_fun."
         )
     return dist
 
 
 def _exponents(data, **axis) -> np.ndarray:
     """
-    Powers of two that bring rows, columns or all data to at most 1 in size.
+    Powers of two that bring each row or column of the data to at most 1 in size.
 
     Dividing by them changes no digit of the data. Distances computed from the
     result are the same, but their squares can't overflow or vanish.
@@ -389,11 +416,22 @@ def _scale_columns(rec_data, don_data) -> tuple[np.ndarray, np.ndarray]:
     return np.ldexp(rec_data, -exponents), np.ldexp(don_data, -exponents)
 
 
-def _length(rec_data, don_data, metric) -> np.ndarray:
-    """Distances that scale with the data: Euclidean, Manhattan and minimax."""
-    exponent = _exponents(np.vstack([rec_data, don_data]))
-    rec_data, don_data = (np.ldexp(x, -exponent) for x in (rec_data, don_data))
-    return np.ldexp(cdist(rec_data, don_data, metric=metric), exponent)
+def _euclidean(rec_data, don_data) -> np.ndarray:
+    """
+    Euclidean distances, also where squared differences overflow or vanish.
+
+    Each such pair of records is measured again after dividing its differences
+    by a power of two, which changes no digit of the distance.
+    """
+    dist = cdist(rec_data, don_data)
+    extreme = (dist < 2.0**-_EXTREME) | (dist > 2.0**_EXTREME)
+    origin = np.zeros((1, rec_data.shape[1]))
+    for i in np.flatnonzero(extreme.any(axis=1)):
+        diff = rec_data[i] - don_data[extreme[i]]
+        exponents = _exponents(diff, axis=1, keepdims=True)
+        lengths = cdist(np.ldexp(diff, -exponents), origin)
+        dist[i, extreme[i]] = np.ldexp(lengths, exponents)[:, 0]
+    return dist
 
 
 def _cosine(rec_data, don_data) -> np.ndarray:
@@ -417,13 +455,16 @@ def _mahalanobis(rec_data, don_data) -> np.ndarray:
     of the data instead, which keeps twice as many digits when variables are
     nearly collinear, and scales every variable first, so units don't matter.
     A constant variable adds nothing to any distance, and is left out.
+
+    Donors as near as the nearest one, but for rounding, are put at exactly its
+    distance, so that they count as tied.
     """
     data = np.vstack(_scale_columns(rec_data, don_data))
     data = data[:, np.ptp(data, axis=0) > 0]
     rec_data, don_data = data[: len(rec_data)], data[len(rec_data) :]
-    squared = np.zeros((len(rec_data), len(don_data)))
+    dist = np.zeros((len(rec_data), len(don_data)))
     if not data.size:
-        return squared
+        return dist
 
     z = data - data[0]  # keeps the digits of a variable that hardly varies
     z = z - z.mean(axis=0)
@@ -439,11 +480,14 @@ def _mahalanobis(rec_data, don_data) -> np.ndarray:
     # Weight the differences, not the records: equal and opposite differences
     # then give exactly equal distances, so ties survive, and none is negative.
     for axis in axes.T:
-        along = np.zeros_like(squared)
+        along = np.zeros_like(dist)
         for x_rec, x_don, weight in zip(rec_data.T, don_data.T, axis):
             along += np.subtract.outer(x_rec, x_don) * weight
-        squared += along**2
-    return np.sqrt(squared)
+        dist = np.hypot(dist, along)  # squares could overflow or vanish
+    # Rounding errors grow with the condition number, s[0] / s[-1].
+    tolerance = 8 * len(s) * np.finfo(float).eps * s[0] / s[-1]
+    nearest = dist.min(axis=1, keepdims=True)
+    return np.where(dist <= nearest * (1 + tolerance), nearest, dist)
 
 
 def _smallest_distances(dist_matrix) -> np.ndarray:
@@ -460,8 +504,7 @@ def _smallest_distances(dist_matrix) -> np.ndarray:
 
 def _nearest(dist_matrix, tie_break, don_weights, rng):
     """Nearest donor per recipient, breaking ties as ``tie_break`` says."""
-    # NaN equals nothing, so a donor at an undefined distance is never taken.
-    is_min = dist_matrix == _smallest_distances(dist_matrix)[:, None]
+    is_min = dist_matrix == dist_matrix.min(axis=1, keepdims=True)
     donor_indices = is_min.argmax(axis=1)  # the first donor at the minimum
     noad = is_min.sum(axis=1)
 
@@ -500,7 +543,16 @@ def _weighted_standardize(
     tuple[np.ndarray, np.ndarray]
         Standardized recipient and donor data.
     """
-    # Compute pooled weighted mean and std
+    mean, std = _weighted_mean_std(rec_data, don_data, rec_weights, don_weights)
+
+    # Avoid division by zero
+    std = np.where(std == 0, 1.0, std)
+
+    return (rec_data - mean) / std, (don_data - mean) / std
+
+
+def _weighted_mean_std(rec_data, don_data, rec_weights, don_weights):
+    """Pooled weighted mean and standard deviation of each variable."""
     total_weight = np.sum(rec_weights) + np.sum(don_weights)
 
     weighted_sum_rec = np.sum(rec_data * rec_weights[:, np.newaxis], axis=0)
@@ -513,16 +565,7 @@ def _weighted_standardize(
     weighted_sq_dev_rec = np.sum(dev_rec**2 * rec_weights[:, np.newaxis], axis=0)
     weighted_sq_dev_don = np.sum(dev_don**2 * don_weights[:, np.newaxis], axis=0)
     weighted_var = (weighted_sq_dev_rec + weighted_sq_dev_don) / total_weight
-    weighted_std = np.sqrt(weighted_var)
-
-    # Avoid division by zero
-    weighted_std = np.where(weighted_std == 0, 1.0, weighted_std)
-
-    # Standardize
-    rec_data_std = (rec_data - weighted_mean) / weighted_std
-    don_data_std = (don_data - weighted_mean) / weighted_std
-
-    return rec_data_std, don_data_std
+    return weighted_mean, np.sqrt(weighted_var)
 
 
 def _constrained_matching(
@@ -534,19 +577,12 @@ def _constrained_matching(
     Several assignments can share the least total distance. Which of them the
     solver returns is arbitrary but repeatable, and doesn't depend on weights.
     """
-    _smallest_distances(dist_matrix)  # every recipient needs a usable donor
-    cost = np.where(np.isnan(dist_matrix), np.inf, dist_matrix)
+    cost = dist_matrix
     if tie_break == "first" and don_weights.max() > 0:
         # As 0.1.0 did: a small charge for each use of a lower-weight donor.
         cost = cost + (1 - don_weights / don_weights.max()) * 1e-10
     n_rec, n_don = cost.shape
-    try:
-        rows, cols = linear_sum_assignment(np.tile(cost, (1, k)))
-    except ValueError as error:
-        raise ValueError(
-            "No assignment gives every recipient a donor at a defined distance "
-            f"with donors used at most k={k} times each."
-        ) from error
+    rows, cols = linear_sum_assignment(np.tile(cost, (1, k)))
     donors = np.empty(n_rec, dtype=int)
     donors[rows] = cols % n_don
     return donors

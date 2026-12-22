@@ -13,6 +13,7 @@
   weights don't change it.
 - A record with a missing or infinite value is never a donor, and changes
   nothing for the others, whatever the distance.
+- Distances are right however much the sizes of the values differ.
 - Donation classes are compared exactly, whatever their type.
 - Mahalanobis distances are right to at least six digits, or raise. They
   don't depend on the variables' units.
@@ -443,6 +444,108 @@ def test_shares_of_donors_count_incomplete_ones(cut_don, k):
     assert rand_hotdeck(rec, don, match_vars=["x"], **kw)["noad"].tolist() == [3]
 
 
+@SETTINGS
+@given(st.data())
+@pytest.mark.filterwarnings("ignore:Missing values", "ignore:don_weights has no")
+def test_donors_with_an_infinite_value_change_nothing(data):
+    """Nor do their other values or their weights, where the rest have gaps."""
+    cell = st.sampled_from([np.nan, -2.0, 0.0, 1.0, 5.0])
+    row, weight = st.tuples(cell, cell), st.sampled_from([1.0, 1.0, 2.0])
+    rec = data.draw(st.lists(row, min_size=1, max_size=4)) + [(0.0, 0.0)]
+    don = data.draw(st.lists(row, min_size=1, max_size=5))
+    broken = data.draw(
+        st.lists(
+            st.tuples(st.sampled_from([np.inf, -np.inf]), st.floats(-1e3, 1e3)),
+            min_size=1,
+            max_size=3,
+        )
+    )
+    broken = [r if data.draw(st.booleans()) else r[::-1] for r in broken]
+    places = data.draw(st.permutations([True] * len(don) + [False] * len(broken)))
+    kept, left_out = iter(don), iter(broken)
+    rows = [next(kept) if usable else next(left_out) for usable in places]
+    rec, mixed = (pd.DataFrame(x, columns=["x", "y"]) for x in (rec, rows))
+    equal = data.draw(st.booleans())
+    mixed["w"] = [
+        1.0 if usable and equal else data.draw(weight if usable else st.floats(0, 9))
+        for usable in places
+    ]
+    kw = dict(
+        dist_fun=data.draw(st.sampled_from(["euclidean", "manhattan", "cosine"])),
+        standardize=data.draw(st.sampled_from([False, True, "if_weighted"])),
+        tie_break=data.draw(st.sampled_from(["first", "random"])),
+        random_state=0,
+    )
+    if data.draw(st.booleans()):
+        kw.update(constr_alg="hungarian", k=len(rec))
+    a, b = (
+        nnd_hotdeck(rec, d, ["x", "y"], don_weights=d["w"], **kw)
+        for d in (mixed, mixed[places])
+    )
+    pd.testing.assert_frame_equal(a["mtc.ids"], b["mtc.ids"])
+    np.testing.assert_array_equal(a["dist.rd"], b["dist.rd"])
+    np.testing.assert_array_equal(mixed.index[a["noad.index"]], a["mtc.ids"]["don.id"])
+
+
+@pytest.mark.parametrize("dist_fun", [m for m in _METRICS if m != "cosine"])
+@pytest.mark.parametrize("scale", [1.0, 1e-150, 1e150])
+def test_values_of_very_different_sizes(dist_fun, scale):
+    """The nearest donor is the nearest, though another is 1e200 times as far."""
+    sizes = np.array([1e-100, 1e-60, 1.0, 1e60, 1e100]) * scale
+    rng = np.random.default_rng(0)
+    for _ in range(40):
+        rec, don = (
+            pd.DataFrame({"x": rng.integers(-3, 4, n) * rng.choice(sizes, n)})
+            for n in (6, 8)
+        )
+        if len(set(rec["x"]) | set(don["x"])) == 1:
+            continue
+        gaps = np.abs(np.subtract.outer(rec["x"].to_numpy(), don["x"].to_numpy()))
+        nearest = gaps.min(axis=1)
+        out = nnd_hotdeck(rec, don, ["x"], dist_fun=dist_fun)
+        chosen = gaps[np.arange(6), out["noad.index"]]
+        np.testing.assert_allclose(chosen, nearest, rtol=1e-14, atol=0)
+        rounding = 1e-14 if dist_fun == "mahalanobis" else 0
+        ties = np.isclose(gaps, nearest[:, None], rtol=rounding, atol=0).sum(axis=1)
+        np.testing.assert_array_equal(out["noad"], ties)
+        if dist_fun != "mahalanobis":
+            np.testing.assert_allclose(out["dist.rd"], nearest, rtol=1e-14, atol=0)
+
+
+@pytest.mark.parametrize("far", [1e-200, 1e200, 1e300])
+@pytest.mark.parametrize("size", [1e-200, 1.0, 1e200])
+def test_standardizing_ignores_how_far_out_weight_zero_is(size, far):
+    """Only records with a positive weight set the scale."""
+    rec = pd.DataFrame({"x": np.array([0.0, 3.0]) * size})
+    don = pd.DataFrame({"x": [1 * size, 4 * size, far]})
+    kw = dict(standardize=True, don_weights=[1, 1, 0], constr_alg="hungarian")
+    if far / size > 1e308:
+        with pytest.raises(ValueError, match="can't be standardized"):
+            nnd_hotdeck(rec, don, ["x"], **kw)
+        return
+    out = nnd_hotdeck(rec, don, ["x"], **kw)
+    if far > size:
+        assert out["noad.index"].tolist() == [0, 1]
+        np.testing.assert_allclose(out["dist.rd"], 1 / np.sqrt(2.5))
+
+
+def test_a_tiny_variable_without_spread_keeps_its_own_units():
+    """As in 0.1.0, which could not square values this small."""
+    rec = pd.DataFrame({"x": [0.0], "y": [1e-200]})
+    don = pd.DataFrame({"x": [9.0, 0.0], "y": [1e-200, 3e-200]})
+    out = nnd_hotdeck(rec, don, ["x", "y"], don_weights=[1, 0], standardize=True)
+    assert out["noad.index"].tolist() == [1]
+    np.testing.assert_allclose(out["dist.rd"], 2e-200, rtol=1e-12)
+
+
+def test_standardizing_needs_a_positive_weight():
+    x = pd.DataFrame({"x": [0.0, 1.0]})
+    with pytest.raises(ValueError, match="every weight is zero"):
+        nnd_hotdeck(
+            x, x, ["x"], rec_weights=[0, 0], don_weights=[0, 0], standardize=True
+        )
+
+
 def test_infinite_values_stay_out_of_the_column_means():
     rec = pd.DataFrame({"x": [np.nan, 1.0]})
     don = pd.DataFrame({"x": [np.inf, 3.0, 2.0]})
@@ -544,39 +647,44 @@ CLASSES = {
 }
 
 
-def _every_hotdeck(rec, don, match_vars=("x",), don_class="g"):
-    """Donor positions from each function that takes donation classes."""
-    match_vars = list(match_vars)
-    kw = dict(don_class=don_class)
-    yield nnd_hotdeck(rec, don, match_vars, **kw)
-    yield nnd_hotdeck(rec, don, match_vars, constr_alg="hungarian", **kw)
-    yield rand_hotdeck(rec, don, match_vars, **kw)
-    yield rand_hotdeck(rec, don, **kw)
-    yield rank_nnd_hotdeck(rec, don, "x", **kw)
-    for method in ("bootstrap", "noise"):
-        yield from mi_matching.mi_nnd_hotdeck(
-            rec, don, match_vars, m=2, method=method, **kw
-        )
+# Each function that takes donation classes, matching on x within classes g
+EVERY_HOTDECK = {
+    "nnd": lambda rec, don: nnd_hotdeck(rec, don, ["x"], "g"),
+    "nnd constrained": lambda rec, don: nnd_hotdeck(
+        rec, don, ["x"], "g", constr_alg="hungarian"
+    ),
+    "rand": lambda rec, don: rand_hotdeck(rec, don, ["x"], "g"),
+    "rand without distances": lambda rec, don: rand_hotdeck(rec, don, don_class="g"),
+    "rank": lambda rec, don: rank_nnd_hotdeck(rec, don, "x", don_class="g"),
+    "mi bootstrap": lambda rec, don: mi_matching.mi_nnd_hotdeck(
+        rec, don, ["x"], m=1, don_class="g", method="bootstrap"
+    )[0],
+    "mi noise": lambda rec, don: mi_matching.mi_nnd_hotdeck(
+        rec, don, ["x"], m=1, don_class="g", method="noise"
+    )[0],
+}
 
 
+@pytest.mark.parametrize("hotdeck", EVERY_HOTDECK)
 @pytest.mark.parametrize("name", CLASSES)
-def test_donation_classes_are_compared_exactly(name):
+def test_donation_classes_are_compared_exactly(name, hotdeck):
     rec_g, don_g, rec_type, don_type = CLASSES[name]
     rec = pd.DataFrame({"x": [0.0], "g": pd.Series(rec_g, dtype=rec_type)})
     # The donor of the right class, at position 1, is never the closest.
     don = pd.DataFrame({"x": [0.0, 9.0, 0.0][: len(don_g)]})
     don["g"] = pd.Series(don_g, dtype=don_type)
-    for out in _every_hotdeck(rec, don):
-        assert out["noad.index"].tolist() == [1]
+    assert EVERY_HOTDECK[hotdeck](rec, don)["noad.index"].tolist() == [1]
 
 
+@pytest.mark.parametrize("hotdeck", EVERY_HOTDECK)
 @pytest.mark.parametrize("missing", [None, np.nan, pd.NA, pd.NaT])
-def test_recipients_need_a_donation_class(missing):
+def test_recipients_need_a_donation_class(missing, hotdeck):
     rec = pd.DataFrame({"x": [0.0, 1.0], "g": pd.Series(["a", missing], dtype=object)})
     don = pd.DataFrame({"x": [0.0, 1.0], "g": pd.Series(["a", missing], dtype=object)})
-    for i in range(6):
-        with pytest.raises(ValueError, match="1 recipients have a missing 'g'"):
-            next(itertools.islice(_every_hotdeck(rec, don), i, None))
+    with pytest.raises(ValueError, match="1 recipients have a missing 'g'"):
+        EVERY_HOTDECK[hotdeck](rec, don)
+    complete = EVERY_HOTDECK[hotdeck](rec.iloc[:1], don)
+    assert complete["noad.index"].tolist() == [0]
 
 
 def _exact_mahalanobis(rec, don):
@@ -609,7 +717,12 @@ def _exact_mahalanobis(rec, don):
 @pytest.mark.parametrize("match", [nnd_hotdeck, rand_hotdeck])
 @pytest.mark.parametrize("gap", [1.0, 1e-3, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-12, 0.0])
 def test_mahalanobis_is_accurate_or_raises(gap, match):
-    """As ``y`` nears a copy of ``x``, up to where they are collinear."""
+    """
+    As ``y`` nears a copy of ``x``, up to where they are collinear.
+
+    The cut-off, about 1.5e-8, applies to the ratio of the smallest singular value
+    to the largest: 2e-8 or more here at a gap of 1e-7, and 6e-9 or less at 1e-8.
+    """
     names = ["x", "y", "z"]
     kw = dict(dist_fun="mahalanobis")
     if match is rand_hotdeck:
@@ -630,7 +743,7 @@ def test_mahalanobis_is_accurate_or_raises(gap, match):
         np.testing.assert_array_equal(out["noad.index"], exact.argmin(axis=1))
         found = out["dist.rd"] if "dist.rd" in out else out["sum.dist"]["dist.rd"]
         np.testing.assert_allclose(found, exact.min(axis=1), rtol=1e-6)
-    assert raised == (0 if gap >= 1e-6 else raised if gap >= 1e-8 else 5)
+    assert raised == (0 if gap >= 1e-7 else 5)
 
 
 def test_mahalanobis_near_collinear_example():
@@ -656,6 +769,22 @@ def test_mahalanobis_keeps_exact_ties_and_exact_matches():
     assert out["noad"].tolist() == [2] and out["noad.index"][0] in (0, 1)
 
 
+def test_mahalanobis_ties_survive_rounding():
+    """Donors at the same distance tie, though the arithmetic rounds differently."""
+    kw = dict(dist_fun="mahalanobis")
+    rec = pd.DataFrame(np.zeros((20, 2)), columns=["x", "y"])
+    don = pd.DataFrame({"x": [1.0, 0.0], "y": [0.0, 1.0]})
+    out = nnd_hotdeck(rec, don, ["x", "y"], don_weights=[1, 0], **kw)
+    assert (out["noad"] == 2).all() and (out["noad.index"] == 0).all()
+    drawn = rand_hotdeck(rec, don, ["x", "y"], cut_don="min", **kw)
+    assert (drawn["noad"] == 2).all()
+    # With one more record than variables, all are equally far from each other.
+    for seed in range(50):
+        x = np.random.default_rng(seed).normal(size=(5, 4))
+        rec, don = (pd.DataFrame(a, columns=list("abcd")) for a in (x[:1], x[1:]))
+        assert nnd_hotdeck(rec, don, list("abcd"), **kw)["noad"].tolist() == [4]
+
+
 @pytest.mark.parametrize("constant", [0.0, 0.1, 1e22, -1e-300])
 @pytest.mark.parametrize("units", [1e-200, 1e-9, 1e-4, 1.0, 1e6, 1e200])
 @pytest.mark.parametrize("match", [nnd_hotdeck, rand_hotdeck])
@@ -674,7 +803,7 @@ def test_mahalanobis_ignores_units_and_constant_variables(units, match, constant
 def test_constrained_matching_stops_when_defined_distances_run_out():
     rec = pd.DataFrame({"x": [1.0, 2.0]})
     don = pd.DataFrame({"x": [np.inf, 1.0]})
-    with pytest.raises(ValueError, match="No assignment"):
+    with pytest.raises(ValueError, match="2 recipients but 1 donors"):
         nnd_hotdeck(rec, don, ["x"], constr_alg="hungarian")
 
 
@@ -742,6 +871,34 @@ def test_rank_hotdeck_counts_only_exact_ties(dtype):
     assert out["noad.index"].tolist() == [1]
     assert out["dist.rd"].tolist() == [0.0]
     assert out["noad"].tolist() == [1]
+
+
+@pytest.mark.parametrize("dtype", ["f8", "i8", "u8", "Int64", "object"])
+def test_rank_hotdeck_adds_up_large_weights_exactly(dtype):
+    """As floats, 2**53 + 1 is 2**53, and every donor would tie."""
+    rec = pd.DataFrame({"x": [1]})
+    for big in (2**53, 2**62):
+        w = pd.Series([1, big, 1], dtype=dtype)
+        don = pd.DataFrame({"x": [2, 0, 1], "w": w})
+        out = rank_nnd_hotdeck(rec, don, "x", weight_don="w")
+        nearest = np.array([1.0, big / (big + 2), (big + 1) / (big + 2)]) == 1
+        assert out["noad"].tolist() == [nearest.sum()]
+        assert nearest[out["noad.index"][0]] and out["dist.rd"].tolist() == [0.0]
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+def test_rank_hotdeck_ranks_categories_in_their_order(ordered):
+    """Not in alphabetical order, where high comes before low."""
+    levels = pd.CategoricalDtype(["low", "mid", "high"], ordered=ordered)
+    rng = np.random.default_rng(0)
+    codes_rec, codes_don = rng.integers(0, 3, 9), rng.integers(0, 3, 12)
+    a, b = (
+        rank_nnd_hotdeck(*(pd.DataFrame({"x": make(c)}) for c in sides), "x")
+        for sides in [(codes_rec, codes_don)]
+        for make in (pd.Series, lambda c: pd.Categorical.from_codes(c, dtype=levels))
+    )
+    for name in ("noad.index", "dist.rd", "noad"):
+        np.testing.assert_array_equal(a[name], b[name])
 
 
 def test_rank_hotdeck_checks_its_columns():
@@ -815,6 +972,23 @@ def test_mi_noise_works_at_any_scale(scale, dist_fun):
             )
             np.testing.assert_array_equal(out["dist.rd"], 0)
             assert out["noad.index"].tolist()[0] == 1
+
+
+@pytest.mark.parametrize("dist_fun", ["cityblock", "Canberra", "sqeuclidean", "dice"])
+@pytest.mark.parametrize("noise_scale", [0, 0.1])
+def test_mi_noise_takes_scipy_metrics(dist_fun, noise_scale):
+    rec, don = pd.DataFrame({"x": [1.0, 5.0]}), pd.DataFrame({"x": [4.0, 1.0, 9.0]})
+    kw = dict(method="noise", noise_scale=noise_scale, m=1, seed=0)
+    (out,) = mi_matching.mi_nnd_hotdeck(rec, don, ["x"], dist_fun=dist_fun, **kw)
+    dist = cdist(rec, don, dist_fun)[[0, 1], out["noad.index"]]
+    np.testing.assert_array_equal(out["dist.rd"], dist)
+    if noise_scale == 0 and dist_fun != "dice":
+        assert out["noad.index"].tolist() == [1, 0]
+    # Dice distances are meant for yes-or-no data, and can be negative for other data.
+    (out,) = mi_matching.mi_nnd_hotdeck(rec + 9, don, ["x"], dist_fun=dist_fun, **kw)
+    assert np.isfinite(out["dist.rd"]).all()
+    with pytest.raises(ValueError, match="euclidian"):
+        mi_matching.mi_nnd_hotdeck(rec, don, ["x"], dist_fun="euclidian", **kw)
 
 
 INT64 = st.integers(-(2**63), 2**63 - 1)

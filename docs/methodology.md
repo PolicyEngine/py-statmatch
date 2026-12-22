@@ -25,10 +25,11 @@ needs no R installation. With and without donation classes, it checks:
 - `create_fused`: the donated values.
 
 Distances match to a relative 1e-9. Where R draws a donor at random, the donor
-itself can't be compared. Rounding splits some ties under cosine and Mahalanobis
-distance, and not always the same ones in R. For those two, the test checks that
-neither tie count exceeds the number of donors within 1e-9 of the nearest, and
-compares donors where only one is that close. R stops where a donation class has
+itself can't be compared. Rounding can split ties under cosine and Mahalanobis
+distance, and not always the same ones in R. For those two, the test counts the
+donors within 1e-9 of the nearest instead, and compares donors where only one is
+that close. `nnd_hotdeck` must count exactly those as tied under Mahalanobis
+distance, and no more than those under cosine. R stops where a donation class has
 too few records for Mahalanobis distance, so those classes aren't compared.
 
 To record R's output again, run `make_cases.py` and `run_statmatch.R` in that
@@ -61,6 +62,10 @@ few donors for every recipient and narrows the donated distribution. In one
 example, 300 recipients matched over 3 groups of 100 tied donors: R used 192
 distinct donors, and the first-donor rule used 3.
 
+Under Mahalanobis distance, donors count as tied when their distances differ by
+no more than rounding error. Under cosine distance, as in R, rounding can split a
+tie: two donors in the same direction may come out a hair apart.
+
 R and Python draw from different random number generators. Under random ties
 they choose different donors, at the same distance.
 
@@ -74,7 +79,7 @@ source and by running both on the same data.
 | `nnd_hotdeck` default distance | Manhattan | Euclidean (`dist_fun="manhattan"` for R's) |
 | Ties in `nnd_hotdeck` | Random draw | Random draw (`tie_break="random"`), weighted by `don_weights` when given |
 | Standardizing matching variables | Never, for Euclidean or Manhattan | Never by default. `standardize=True` always does, weighted by `rec_weights` and `don_weights`; `"if_weighted"` does when either varies |
-| Survey weights in `nnd_hotdeck` | None | Weight the draw among tied donors, and the scaling when standardizing. Constrained matching draws nothing, so there they matter only for scaling |
+| Survey weights in `nnd_hotdeck` | None | Weight the draw among tied donors, and the scaling when standardizing. Constrained matching draws nothing, so there they matter only for scaling, or for the small penalty of `tie_break="first"` |
 | Constrained matching, `k` | Honoured with lpSolve; the Hungarian route uses each donor once | Honoured by both names. `"hungarian"` and `"lpsolve"` run the same SciPy assignment solver |
 | Missing matching values, several matching variables | Manhattan and Euclidean distance skip the missing variables and scale up the rest, so the record can still match | `nnd_hotdeck` fills with pooled column means and warns. `rand_hotdeck` leaves the donor out, and stops if a recipient has no other |
 | Missing matching values, one matching variable | `RANDwNND.hotdeck` leaves the donor out, but stops when a rule that takes a set number of donors (`"rot"`, `"span"` or `"exact"`) runs out of defined distances. `NND.hotdeck` returns no donor for any recipient that has a missing distance, and stops if all are missing | As above. `rand_hotdeck` draws from the donors that remain. As in R, `"rot"` and `"span"` still count the donors left out when they set how many to take |
@@ -84,7 +89,7 @@ source and by running both on the same data.
 | `noad` in `nnd_hotdeck` | Number of donors at the smallest distance | Same (`noad`); `noad.index` holds the donor positions |
 | `sd` in `rand_hotdeck`'s `sum.dist` | Sample standard deviation | Population standard deviation |
 | `k` beyond the number of donors in `rand_hotdeck` | Stops with `cut.don="exact"`, or with a `"span"` above 1 | Uses every donor |
-| `k` that isn't a whole number, with `cut.don="exact"` | Rounded down | Stops |
+| `k` that isn't a whole number, with `cut.don="exact"` | Rounded down, and stops below 1 | Stops |
 | Negative `k.dist` in `rand_hotdeck` | Warns and returns no donor | Stops |
 | Ties in `rank_nnd_hotdeck` | Random draw | The i-th recipient takes tied donor i modulo their number |
 | Constrained `rank_nnd_hotdeck` with more recipients than donors | Allowed with lpSolve, reusing donors | Stops |
@@ -108,6 +113,9 @@ differed from the others. These calls are the exceptions:
   on a single matching variable, and accepted collinear ones.
 - **With missing values in columns narrower than float64**, such as float32 or
   float16. 0.1.0 computed the column means in the narrower type.
+- **With a matching variable that is missing in every record.** This now raises
+  an error. 0.1.0 left the distance undefined, or ignored the variable under
+  minimax distance.
 - **With cosine distance and an all-zero record.** 0.1.0 left the distance
   undefined, and could choose a donor at it.
 - **With infinite values, or values so large or small that their squares
