@@ -219,6 +219,11 @@ def nnd_hotdeck(
             f"{unusable.sum()} recipients have no donor at a defined distance: a "
             "matching variable is infinite, or missing in every record."
         )
+    if not np.isfinite(don_data).all():  # filled with a mean that overflowed
+        raise ValueError(
+            "The mean of a matching variable, which fills its missing values, is too "
+            "large to represent. Rescale the matching variables."
+        )
 
     if _use_standardization(standardize, rec_weights, don_weights):
         with np.errstate(all="ignore"):

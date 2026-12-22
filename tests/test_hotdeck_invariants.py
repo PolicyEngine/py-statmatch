@@ -499,6 +499,19 @@ def test_infinite_donors_do_not_change_how_the_mean_rounds(extra):
     assert out["noad.index"].tolist() == [1]
 
 
+@pytest.mark.parametrize("donors", [[np.nan, 1e308], [1e308, np.nan]])
+@pytest.mark.parametrize(
+    "kw", [{}, {"standardize": True}, {"constr_alg": "hungarian", "k": 2}]
+)
+@pytest.mark.parametrize("tie_break", ["first", "random"])
+@pytest.mark.filterwarnings("ignore:Missing values", "ignore:overflow")
+def test_a_mean_too_large_to_represent_raises(donors, kw, tie_break):
+    """It would fill the gap with infinity, and that donor could then be chosen."""
+    rec, don = pd.DataFrame({"x": [1e308]}), pd.DataFrame({"x": donors})
+    with pytest.raises(ValueError, match="mean of a matching variable"):
+        nnd_hotdeck(rec, don, ["x"], tie_break=tie_break, **kw)
+
+
 @pytest.mark.parametrize("gaps", [False, True])
 @pytest.mark.filterwarnings("ignore:Missing values")
 def test_infinite_donors_do_not_change_a_digit(gaps):
@@ -963,6 +976,28 @@ def test_rank_hotdeck_takes_weights_that_are_not_floats(weights, make):
     )
     assert out["noad.index"].tolist() == floats["noad.index"].tolist()
     assert out["dist.rd"].tolist() == floats["dist.rd"].tolist()
+
+
+@pytest.mark.parametrize("make", [int, str, Decimal, lambda w: f"{w}.0"])
+def test_rank_hotdeck_adds_up_large_weights_exactly_whatever_their_type(make):
+    """As floats, both weights are 2**54, and the donors would tie."""
+    rec = pd.DataFrame({"x": [1, 2], "w": [3, 1]})
+    don = pd.DataFrame({"x": [1, 2]})
+    don["w"] = pd.Series([make(2**54 - 1), make(2**54 + 2)], dtype=object)
+    out = rank_nnd_hotdeck(rec, don, "x", weight_rec="w", weight_don="w")
+    assert out["noad.index"][0] == 1 and out["noad"][0] == 1
+
+
+@pytest.mark.parametrize("make", [str, Decimal])
+def test_rank_hotdeck_rounds_weights_that_read_as_whole_numbers(make):
+    """The first weight is 1.0 as a float. Cut off instead, it would be 0."""
+    don = pd.DataFrame({"x": [1, 2], "w": [make("0." + "9" * 20), make("1")]})
+    got, want = (
+        rank_nnd_hotdeck(pd.DataFrame({"x": [1, 2]}), d, "x", weight_don="w")
+        for d in (don, don.assign(w=1))
+    )
+    np.testing.assert_array_equal(got["noad.index"], want["noad.index"])
+    np.testing.assert_array_equal(got["dist.rd"], want["dist.rd"])
 
 
 @pytest.mark.parametrize("ordered", [True, False])

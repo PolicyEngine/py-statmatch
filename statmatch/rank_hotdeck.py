@@ -6,7 +6,7 @@ matching. It finds donor records for recipients by computing distances based
 on empirical cumulative distribution function (ECDF) percentage points.
 """
 
-from numbers import Integral
+from decimal import Decimal
 from typing import Dict, List, Optional, Union
 import numpy as np
 import pandas as pd
@@ -155,10 +155,9 @@ def _exact_weights(column: pd.Series) -> np.ndarray:
     """
     weights = _weight_vector(column, len(column), column.name)
     if (weights == np.floor(weights)).all():
-        # A large integer is exact only in the column; text is a number only here.
-        exact = [
-            int(w if isinstance(w, Integral) else f) for w, f in zip(column, weights)
-        ]
+        # From the column, because floats round whole numbers above 2**53. Python
+        # reads text such as "2.0" as a decimal but not as an integer.
+        exact = [round(Decimal(w) if isinstance(w, str) else w) for w in column]
         return np.array(exact, dtype=object)
     return weights
 

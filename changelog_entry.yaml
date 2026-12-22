@@ -17,7 +17,7 @@
     - Merging to main no longer pushes a built site to gh-pages, which GitHub Pages doesn't serve (it serves the Markdown in docs/). The docs build remains as a check.
     - Constrained nnd_hotdeck no longer prefers higher-weight donors, except with tie_break="first". The preference could buy a worse assignment. It warns when don_weights would have no effect.
     - Mahalanobis distance leaves out constant variables and raises ValueError when variables are collinear, in nnd_hotdeck, rand_hotdeck, bayesian_match and mi_nnd_hotdeck.
-    - A recipient with a missing donation class, a matching variable that is missing in every record, or a distance that is undefined or too large to represent, raises ValueError.
+    - A recipient with a missing donation class, a matching variable that is missing in every record, or a distance or column mean that is undefined or too large to represent, raises ValueError.
     - mi_nnd_hotdeck's noise method computes distances as nnd_hotdeck does. With don_class it scales the noise by the spread of all distances in the class, as it does without classes, instead of recipient by recipient. Seeded results with don_class therefore change.
     - rand_hotdeck raises ValueError when k is out of range for its cut_don rule, and rank_nnd_hotdeck when a ranked variable has missing values or weights are all zero.
     - create_fused raises ValueError when two donated variables would get the same name, or a ".don" name is already a recipient variable.
