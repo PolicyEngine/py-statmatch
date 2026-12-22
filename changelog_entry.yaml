@@ -27,7 +27,7 @@
     - nnd_hotdeck raises a clear error when donors cannot cover the recipients under the cap.
     - create_fused checks that mtc.ids holds index labels of both data sets, so position-based ids no longer donate the wrong rows on a shuffled index.
     - mixed_mtc no longer reseeds NumPy's global generator.
-    - The versioning workflow computes the version from every changelog bump instead of reading the first entry's version.
+    - The versioning workflow computes the version from every changelog bump instead of reading the first entry's version. It uses the repository's own GitHub token, because the organization's was rejected.
     - Missing matching values now warn when they are replaced by column means; w_don and w_rec map to don_weights and rec_weights with a deprecation warning; cut_don raises NotImplementedError instead of being ignored.
     - nnd_hotdeck and rand_hotdeck never choose a donor with an infinite matching value, and rand_hotdeck never one with a missing value, whatever the distance. Such a donor no longer spoils Mahalanobis or Gower distances for the others. In nnd_hotdeck, one with an infinite value has no part in anything else either, such as the column means or the choice to standardize.
     - bayesian_match gives no weight to a donor with a missing or infinite matching value when it uses distances (prior="distance_weighted", or k_neighbors). It raised an error or could give such a donor weight. prior="distance_weighted" also works when every distance is zero, or all of a recipient's donors are far away.
