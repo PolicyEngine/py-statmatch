@@ -6,6 +6,7 @@ matching. It finds donor records for recipients by computing distances based
 on empirical cumulative distribution function (ECDF) percentage points.
 """
 
+from numbers import Integral
 from typing import Dict, List, Optional, Union
 import numpy as np
 import pandas as pd
@@ -149,11 +150,16 @@ def _exact_weights(column: pd.Series) -> np.ndarray:
     Weights in a type whose sums don't lose the small ones and create ties.
 
     Whole numbers become Python integers, which add up exactly. Others become
-    double-precision floats, also when the column is narrower.
+    double-precision floats, also when the column is narrower. The shares of the
+    total that _weighted_ecdf makes of either are double precision, as in R.
     """
     weights = _weight_vector(column, len(column), column.name)
     if (weights == np.floor(weights)).all():
-        return np.array([int(w) for w in column], dtype=object)
+        # A large integer is exact only in the column; text is a number only here.
+        exact = [
+            int(w if isinstance(w, Integral) else f) for w, f in zip(column, weights)
+        ]
+        return np.array(exact, dtype=object)
     return weights
 
 

@@ -63,8 +63,13 @@ example, 300 recipients matched over 3 groups of 100 tied donors: R used 192
 distinct donors, and the first-donor rule used 3.
 
 Under Mahalanobis distance, donors count as tied when their distances differ by
-no more than rounding error. Under cosine distance, as in R, rounding can split a
-tie: two donors in the same direction may come out a hair apart.
+no more than rounding error can explain. That is a relative difference of about
+2e-15 for each matching variable, and more when variables are nearly collinear.
+Without this margin, rounding would split true ties; with it, donors whose
+distances truly differ by less than that also count as tied.
+
+Under cosine distance, as in R, rounding can split a tie: two donors in the same
+direction may come out a hair apart.
 
 R and Python draw from different random number generators. Under random ties
 they choose different donors, at the same distance.
@@ -92,6 +97,7 @@ source and by running both on the same data.
 | `k` that isn't a whole number, with `cut.don="exact"` | Rounded down, and stops below 1 | Stops |
 | Negative `k.dist` in `rand_hotdeck` | Warns and returns no donor | Stops |
 | Ties in `rank_nnd_hotdeck` | Random draw | The i-th recipient takes tied donor i modulo their number |
+| Large weights in `rank_nnd_hotdeck` | Added up and compared in double precision, so weights below about 1e-16 of the total can leave donors tied | Whole-number weights are added up exactly, but their shares of the total are compared in double precision, with the same limit |
 | Constrained `rank_nnd_hotdeck` with more recipients than donors | Allowed with lpSolve, reusing donors | Stops |
 | A `z_vars` name that the recipients already have, in `create_fused` | Both columns are kept, under the same name | The donated values replace the recipients'. Two donated variables under one name are an error |
 | Unmatched recipients in `create_fused` | Missing | Missing; integer and boolean variables become pandas' nullable types, so large integers stay exact |

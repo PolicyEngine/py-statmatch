@@ -77,6 +77,8 @@ def test_examples_run(page, tmp_path, monkeypatch):
     names["recipients"].to_csv("recipients.csv")
     for block in BLOCK.findall(page.read_text(encoding="utf-8")):
         exec(compile(block, page.name, "exec"), names)
+    if page.stem == "README":  # its diagnostics describe a match that found donors
+        assert np.isfinite(names["balance"].select_dtypes("number")).all(axis=None)
     plt.close("all")
 
 

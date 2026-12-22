@@ -24,6 +24,7 @@
   change nothing for the others.
 """
 
+from decimal import Decimal
 import itertools
 import math
 import warnings
@@ -449,7 +450,7 @@ def test_shares_of_donors_count_incomplete_ones(cut_don, k):
 @pytest.mark.filterwarnings("ignore:Missing values", "ignore:don_weights has no")
 def test_donors_with_an_infinite_value_change_nothing(data):
     """Nor do their other values or their weights, where the rest have gaps."""
-    cell = st.sampled_from([np.nan, -2.0, 0.0, 1.0, 5.0])
+    cell = st.sampled_from([np.nan, -2.0, 0.0, 0.7, 1.1, 1.5])  # sums must round
     row, weight = st.tuples(cell, cell), st.sampled_from([1.0, 1.0, 2.0])
     rec = data.draw(st.lists(row, min_size=1, max_size=4)) + [(0.0, 0.0)]
     don = data.draw(st.lists(row, min_size=1, max_size=5))
@@ -485,6 +486,35 @@ def test_donors_with_an_infinite_value_change_nothing(data):
     pd.testing.assert_frame_equal(a["mtc.ids"], b["mtc.ids"])
     np.testing.assert_array_equal(a["dist.rd"], b["dist.rd"])
     np.testing.assert_array_equal(mixed.index[a["noad.index"]], a["mtc.ids"]["don.id"])
+
+
+@pytest.mark.parametrize("extra", [0, 1, 3])
+@pytest.mark.filterwarnings("ignore:Missing values")
+def test_infinite_donors_do_not_change_how_the_mean_rounds(extra):
+    """The mean is 1.0 but for rounding, between donors at 0.9 and 1.1."""
+    rec = pd.DataFrame({"x": [np.nan], "y": [0.0]})
+    don = pd.DataFrame({"x": [0.7, 1.1, 1.5, 1.6, 0.9, 0.2], "y": 0.0})
+    don = pd.concat([don, pd.DataFrame({"x": [np.inf] * extra, "y": 123.0})])
+    out = nnd_hotdeck(rec, don, ["x", "y"], tie_break="first")
+    assert out["noad.index"].tolist() == [1]
+
+
+@pytest.mark.parametrize("gaps", [False, True])
+@pytest.mark.filterwarnings("ignore:Missing values")
+def test_infinite_donors_do_not_change_a_digit(gaps):
+    """Nor through the arrays' memory order, which sets how NumPy rounds sums."""
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        rec, don = (
+            pd.DataFrame(rng.normal(size=(30, 2)), columns=["x", "y"]) for _ in "ab"
+        )
+        if gaps:
+            rec.loc[:5, "x"] = don.loc[:5, "y"] = np.nan
+        don.loc[29, "x"] = np.inf
+        with_it, without = (
+            nnd_hotdeck(rec, d, ["x", "y"], standardize=True) for d in (don, don[:29])
+        )
+        np.testing.assert_array_equal(with_it["dist.rd"], without["dist.rd"])
 
 
 @pytest.mark.parametrize("dist_fun", [m for m in _METRICS if m != "cosine"])
@@ -536,6 +566,18 @@ def test_a_tiny_variable_without_spread_keeps_its_own_units():
     out = nnd_hotdeck(rec, don, ["x", "y"], don_weights=[1, 0], standardize=True)
     assert out["noad.index"].tolist() == [1]
     np.testing.assert_allclose(out["dist.rd"], 2e-200, rtol=1e-12)
+
+
+@pytest.mark.parametrize("far", [1.0, 1e100, 1e200, 1e300])
+@pytest.mark.parametrize("units", [1e-300, 1e-200, 1.0, 1e150])
+@pytest.mark.parametrize("value", [0.0, 1.0])
+def test_a_weight_zero_outlier_does_not_stop_standardizing(units, far, value):
+    """Only the outlier differs, so the variable keeps its own units."""
+    x = value * units
+    rec, don = pd.DataFrame({"x": [x]}), pd.DataFrame({"x": [x, x + far, x - far]})
+    out = nnd_hotdeck(rec, don, ["x"], don_weights=[1, 0, 0], standardize=True)
+    assert out["noad.index"].tolist() == [0] or x + far == x
+    assert out["dist.rd"].tolist() == [0.0]
 
 
 def test_standardizing_needs_a_positive_weight():
@@ -798,6 +840,17 @@ def test_mahalanobis_ties_survive_rounding():
         assert nnd_hotdeck(rec, don, list("abcd"), **kw)["noad"].tolist() == [4]
 
 
+@pytest.mark.parametrize("gap, tied", [(2.0**-24, 2), (2.0**-10, 1)])
+def test_mahalanobis_ties_have_a_documented_margin(gap, tied):
+    """Donors 0 and 1 differ by gap**2, relatively: as little as rounding, or more."""
+    rec = pd.DataFrame({"x": [0.0], "y": [0.0]})
+    don = pd.DataFrame({"x": [1.0, 1, -2, 0, 0], "y": [gap, 0, 0, 2, -2]})
+    kw = dict(dist_fun="mahalanobis", tie_break="first")
+    out = nnd_hotdeck(rec, don, ["x", "y"], **kw)
+    assert out["noad"].tolist() == [tied]
+    assert out["noad.index"].tolist() == [2 - tied]
+
+
 @pytest.mark.parametrize("constant", [0.0, 0.1, 1e22, -1e-300])
 @pytest.mark.parametrize("units", [1e-200, 1e-9, 1e-4, 1.0, 1e6, 1e200])
 @pytest.mark.parametrize("match", [nnd_hotdeck, rand_hotdeck])
@@ -897,6 +950,19 @@ def test_rank_hotdeck_adds_up_large_weights_exactly(dtype):
         nearest = np.array([1.0, big / (big + 2), (big + 1) / (big + 2)]) == 1
         assert out["noad"].tolist() == [nearest.sum()]
         assert nearest[out["noad.index"][0]] and out["dist.rd"].tolist() == [0.0]
+
+
+@pytest.mark.parametrize("weights", [["1.0", "2.0"], ["1", "2"], ["1.5", "2.5"]])
+@pytest.mark.parametrize("make", [str, Decimal])
+def test_rank_hotdeck_takes_weights_that_are_not_floats(weights, make):
+    rec = pd.DataFrame({"x": [1, 2]})
+    don = pd.DataFrame({"x": [1, 2], "w": [make(w) for w in weights]})
+    out, floats = (
+        rank_nnd_hotdeck(rec, don.assign(w=w), "x", weight_don="w")
+        for w in (don["w"], [float(w) for w in weights])
+    )
+    assert out["noad.index"].tolist() == floats["noad.index"].tolist()
+    assert out["dist.rd"].tolist() == floats["dist.rd"].tolist()
 
 
 @pytest.mark.parametrize("ordered", [True, False])

@@ -202,6 +202,15 @@ def nnd_hotdeck(
 
     rec_data = data_rec[match_vars].to_numpy(dtype=float)
     don_data = data_don[match_vars].to_numpy(dtype=float)
+    # Leave out donors with an infinite value before anything is computed, as if
+    # they had not been passed. Dropping them later would change the arrays'
+    # memory order, and so how NumPy rounds means and standard deviations.
+    usable = np.flatnonzero(~np.isinf(don_data).any(axis=1))
+    if len(usable) < n_don:
+        if not len(usable):
+            raise ValueError("Every donor has an infinite matching value.")
+        data_don, don_weights = data_don.iloc[usable], don_weights[usable]
+        don_data = data_don[match_vars].to_numpy(dtype=float)
     rec_data, don_data = _fill_missing(rec_data, don_data)
 
     unusable = ~np.isfinite(rec_data).all(axis=1)
@@ -210,14 +219,6 @@ def nnd_hotdeck(
             f"{unusable.sum()} recipients have no donor at a defined distance: a "
             "matching variable is infinite, or missing in every record."
         )
-    # Leave out donors with an infinite value before anything is computed, so
-    # that no scaling, weight or choice can depend on them.
-    usable = np.flatnonzero(np.isfinite(don_data).all(axis=1))
-    if len(usable) < n_don:
-        if not len(usable):
-            raise ValueError("Every donor has an infinite matching value.")
-        data_don = data_don.iloc[usable]
-        don_data, don_weights = don_data[usable], don_weights[usable]
 
     if _use_standardization(standardize, rec_weights, don_weights):
         with np.errstate(all="ignore"):
@@ -355,8 +356,14 @@ def _standardize(rec_data, don_data, rec_weights, don_weights):
 
     counted = (np.ldexp(data, -exponents) for data in counted)
     mean, std = _weighted_mean_std(*counted, rec_weights, don_weights)
-    # A variable without spread keeps its own units.
-    std = np.where(std == 0, np.ldexp(1.0, -exponents), std)
+    # A variable without spread keeps its own units, however far out the records
+    # of weight zero are.
+    flat = std == 0
+    mean, std = (
+        np.where(flat, np.ldexp(mean, exponents), mean),
+        np.where(flat, 1.0, std),
+    )
+    exponents = np.where(flat, 0, exponents)
     return tuple((np.ldexp(x, -exponents) - mean) / std for x in (rec_data, don_data))
 
 
@@ -457,7 +464,8 @@ def _mahalanobis(rec_data, don_data) -> np.ndarray:
     A constant variable adds nothing to any distance, and is left out.
 
     Donors as near as the nearest one, but for rounding, are put at exactly its
-    distance, so that they count as tied.
+    distance, so that they count as tied. That can join a few donors whose
+    distances differ by as little as rounding does.
     """
     data = np.vstack(_scale_columns(rec_data, don_data))
     data = data[:, np.ptp(data, axis=0) > 0]

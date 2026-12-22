@@ -37,7 +37,7 @@
     - rand_hotdeck supports cosine and Chebyshev distance, and Mahalanobis distance on one variable.
     - bayesian_match computes minimax distance when asked for it, instead of Euclidean, and supports Mahalanobis distance on one variable.
     - Mahalanobis distance in nnd_hotdeck, rand_hotdeck and bayesian_match no longer adds 1e-6 to each variance, which changed matches when a variable's units were small. It is computed from the data's singular value decomposition, and matches R's wherever R's covariance matrix is well conditioned. Donors whose distances differ only by rounding count as tied.
-    - rank_nnd_hotdeck counts only donors at exactly the smallest distance as tied, and adds up weights in double precision, or exactly if they are whole numbers.
+    - rank_nnd_hotdeck counts only donors at exactly the smallest distance as tied, and adds up weights in double precision, or exactly if they are whole numbers. It compares their shares of the total in double precision, as R does.
     - mi_nnd_hotdeck's bootstrap resamples donor weights along with the donors, and an integer random_state no longer repeats the same draws in every imputation.
     - mi_nnd_hotdeck's noise method raises on nnd_hotdeck arguments it would ignore, and works at any scale of the matching variables.
     - create_fused rejects missing index labels and keeps large integers exact, including sparse ones.
