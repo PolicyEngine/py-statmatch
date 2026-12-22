@@ -7,6 +7,7 @@ on empirical cumulative distribution function (ECDF) percentage points.
 """
 
 from decimal import Decimal
+from numbers import Integral
 from typing import Dict, List, Optional, Union
 import numpy as np
 import pandas as pd
@@ -149,15 +150,21 @@ def _exact_weights(column: pd.Series) -> np.ndarray:
     """
     Weights in a type whose sums don't lose the small ones and create ties.
 
-    Whole numbers become Python integers, which add up exactly. Others become
-    double-precision floats, also when the column is narrower. The shares of the
-    total that _weighted_ecdf makes of either are double precision, as in R.
+    Whole numbers become Python integers, which add up exactly. Integers, text and
+    Decimal keep every digit; other types are read as floats first. Weights with
+    fractions become double-precision floats, also when the column is narrower. The
+    shares of the total that _weighted_ecdf makes are double precision, as in R.
     """
     weights = _weight_vector(column, len(column), column.name)
     if (weights == np.floor(weights)).all():
-        # From the column, because floats round whole numbers above 2**53. Python
-        # reads text such as "2.0" as a decimal but not as an integer.
-        exact = [round(Decimal(w) if isinstance(w, str) else w) for w in column]
+        # Floats round whole numbers above 2**53, so take the types that can hold
+        # larger ones from the column. For any other type, the float is the value.
+        exact = [
+            round(Decimal(w))
+            if isinstance(w, (str, Decimal))
+            else int(w if isinstance(w, Integral) else f)
+            for w, f in zip(column, weights)
+        ]
         return np.array(exact, dtype=object)
     return weights
 

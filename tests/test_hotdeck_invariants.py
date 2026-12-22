@@ -988,6 +988,38 @@ def test_rank_hotdeck_adds_up_large_weights_exactly_whatever_their_type(make):
     assert out["noad.index"][0] == 1 and out["noad"][0] == 1
 
 
+_WEIGHT_COLUMNS = {
+    **{
+        dtype: lambda v, dtype=dtype: pd.Series(v).astype(dtype)
+        for dtype in ("int8", "uint64", "Int64", "float32", "Float64", "category")
+    },
+    "bool": lambda v: pd.Series([w == 1 for w in v]),
+    "boolean": lambda v: pd.Series([w == 1 for w in v], dtype="boolean"),
+    "string": lambda v: pd.Series([str(w) for w in v], dtype="string"),
+    "category of text": lambda v: pd.Series([str(w) for w in v], dtype="category"),
+    "bytes": lambda v: pd.Series([str(w).encode() for w in v]),
+    "Decimal": lambda v: pd.Series([Decimal(w) for w in v]),
+    "Fraction": lambda v: pd.Series([Fraction(w) for w in v]),
+    "mixed": lambda v: pd.Series(
+        [f(w) for f, w in zip((str, np.int64, float, np.float32), v)], dtype=object
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", _WEIGHT_COLUMNS)
+@pytest.mark.parametrize("weights", [[1, 1, 1, 1], [0, 1, 1, 0], [3, 1, 2, 5]])
+def test_rank_hotdeck_takes_weights_of_any_type(kind, weights):
+    column = _WEIGHT_COLUMNS[kind](weights)
+    as_int = column.astype(int) if "bool" in kind else pd.Series(weights)
+    rec = pd.DataFrame({"x": [1, 2, 3, 4], "w": column})
+    don = pd.DataFrame({"x": [1, 3, 5, 7], "w": column[::-1].reset_index(drop=True)})
+    got = rank_nnd_hotdeck(rec, don, "x", weight_rec="w", weight_don="w")
+    rec["w"], don["w"] = as_int, as_int[::-1].reset_index(drop=True)
+    want = rank_nnd_hotdeck(rec, don, "x", weight_rec="w", weight_don="w")
+    for key in ("noad.index", "noad", "dist.rd"):
+        np.testing.assert_array_equal(got[key], want[key])
+
+
 @pytest.mark.parametrize("make", [str, Decimal])
 def test_rank_hotdeck_rounds_weights_that_read_as_whole_numbers(make):
     """The first weight is 1.0 as a float. Cut off instead, it would be 0."""

@@ -97,7 +97,7 @@ source and by running both on the same data.
 | `k` that isn't a whole number, with `cut.don="exact"` | Rounded down, and stops below 1 | Stops |
 | Negative `k.dist` in `rand_hotdeck` | Warns and returns no donor | Stops |
 | Ties in `rank_nnd_hotdeck` | Random draw | The i-th recipient takes tied donor i modulo their number |
-| Large weights in `rank_nnd_hotdeck` | Added up and compared in double precision, so weights below about 1e-16 of the total can leave donors tied | Whole-number weights are added up exactly, but their shares of the total are compared in double precision, with the same limit |
+| Large weights in `rank_nnd_hotdeck` | Added up and compared in double precision, so weights below about 1e-16 of the total can leave donors tied | Whole-number weights stored as integers, text or `Decimal` are added up exactly. Shares of the total are compared in double precision, with the same limit |
 | Constrained `rank_nnd_hotdeck` with more recipients than donors | Allowed with lpSolve, reusing donors | Stops |
 | A `z_vars` name that the recipients already have, in `create_fused` | Both columns are kept, under the same name | The donated values replace the recipients'. Two donated variables under one name are an error |
 | Unmatched recipients in `create_fused` | Missing | Missing; integer and boolean variables become pandas' nullable types, so large integers stay exact |
