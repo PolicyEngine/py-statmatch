@@ -5,9 +5,15 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from ._ids import class_blocks, match_ids, rows_by_class
 from ._random import resolve_rng
 from .create_fused import create_fused
-from .nnd_hotdeck import _fill_missing, _weight_vector, nnd_hotdeck
+from .nnd_hotdeck import (
+    _distance_matrix,
+    _fill_missing,
+    _weight_vector,
+    nnd_hotdeck,
+)
 
 
 def mi_nnd_hotdeck(
@@ -47,7 +53,8 @@ def mi_nnd_hotdeck(
         - "bootstrap": Bootstrap resample donors for each imputation
         - "noise": Add noise to distances before matching
     noise_scale : float, default=0.1
-        Scale of noise to add (relative to distance standard deviation).
+        Scale of noise to add, relative to the standard deviation of the
+        distances (within each donation class, with ``don_class``).
         Only used when method="noise".
     seed : Optional[int], default=None
         Random seed for reproducibility.
@@ -137,11 +144,8 @@ def _mi_bootstrap_match(
     if don_class is not None:
         # Bootstrap within each donation class
         bootstrap_indices = []
-        classes = data_don[don_class].unique()
 
-        for cls in classes:
-            cls_mask = data_don[don_class] == cls
-            cls_indices = np.where(cls_mask)[0]
+        for cls_indices in rows_by_class(data_don[don_class]).values():
             n_cls = len(cls_indices)
             # Bootstrap resample within class
             resampled = np.random.choice(cls_indices, size=n_cls, replace=True)
@@ -196,10 +200,7 @@ def _mi_noise_match(
     **kwargs,
 ) -> Dict[str, Union[np.ndarray, pd.DataFrame]]:
     """Perform matching with noise added to distances."""
-    from scipy.spatial.distance import cdist
-
     n_rec = len(data_rec)
-    n_don = len(data_don)
 
     # Prepare matching data
     rec_data, don_data = _fill_missing(
@@ -207,76 +208,31 @@ def _mi_noise_match(
         data_don[match_vars].to_numpy(dtype=float),
     )
 
-    # Initialize results
     donor_indices = np.zeros(n_rec, dtype=int)
     distances = np.zeros(n_rec)
 
-    if don_class is not None:
-        rec_classes = data_rec[don_class].values
-        don_classes = data_don[don_class].values
+    for _, rec_idx, don_idx in class_blocks(data_rec, data_don, don_class):
+        dist_matrix = _distance_matrix(rec_data[rec_idx], don_data[don_idx], dist_fun)
+        if np.isnan(dist_matrix).any():
+            raise ValueError("Matching variables must not hold infinite values")
 
-        for i in range(n_rec):
-            cls = rec_classes[i]
-            don_mask = don_classes == cls
+        # Add noise to distances. Scaling by the largest first keeps their
+        # standard deviation from overflowing.
+        largest = dist_matrix.max() or 1.0
+        sd = np.std(dist_matrix / largest) * largest
+        noise = np.random.normal(0, noise_scale * sd, dist_matrix.shape)
+        noisy = np.maximum(0, dist_matrix + noise)
 
-            if not np.any(don_mask):
-                raise ValueError(f"No donors found for class '{cls}'")
-
-            rec_data_i = rec_data[i : i + 1]
-            don_data_cls = don_data[don_mask]
-
-            # Compute distances
-            if dist_fun.lower() == "manhattan":
-                dist_vec = cdist(rec_data_i, don_data_cls, "cityblock")[0]
-            else:
-                dist_vec = cdist(rec_data_i, don_data_cls, dist_fun.lower())[0]
-
-            _check_defined(dist_vec)
-
-            # Add noise to distances
-            noise = np.random.normal(0, noise_scale * np.std(dist_vec), len(dist_vec))
-            dist_vec_noisy = np.maximum(0, dist_vec + noise)
-
-            # Find best match with noisy distances
-            best_local = np.argmin(dist_vec_noisy)
-            don_idx_global = np.where(don_mask)[0]
-            donor_indices[i] = don_idx_global[best_local]
-            distances[i] = dist_vec[best_local]  # Report actual distance
-    else:
-        # Compute full distance matrix
-        if dist_fun.lower() == "manhattan":
-            dist_matrix = cdist(rec_data, don_data, "cityblock")
-        else:
-            dist_matrix = cdist(rec_data, don_data, dist_fun.lower())
-
-        _check_defined(dist_matrix)
-
-        # Add noise to distances
-        noise = np.random.normal(
-            0, noise_scale * np.std(dist_matrix), dist_matrix.shape
-        )
-        dist_matrix_noisy = np.maximum(0, dist_matrix + noise)
-
-        # Find best matches
-        donor_indices = np.argmin(dist_matrix_noisy, axis=1)
-        distances = dist_matrix[np.arange(n_rec), donor_indices]
-
-    # Create results
-    mtc_ids = pd.DataFrame(
-        {"rec.id": data_rec.index, "don.id": data_don.index[donor_indices]}
-    )
+        # Find best matches, and report their actual distances
+        best = np.argmin(noisy, axis=1)
+        donor_indices[rec_idx] = don_idx[best]
+        distances[rec_idx] = dist_matrix[np.arange(len(rec_idx)), best]
 
     return {
-        "mtc.ids": mtc_ids,
+        "mtc.ids": match_ids(data_rec, data_don, donor_indices),
         "noad.index": donor_indices,
         "dist.rd": distances,
     }
-
-
-def _check_defined(distances: np.ndarray) -> None:
-    """Stop on undefined distances, which would make every noisy one undefined."""
-    if np.isnan(distances).any():
-        raise ValueError("Some distances are undefined (NaN); use another dist_fun")
 
 
 def mi_create_fused(

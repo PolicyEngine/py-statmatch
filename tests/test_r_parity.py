@@ -4,8 +4,11 @@
 this runs without R. ``run_statmatch.R`` there re-records it.
 
 R draws donors at random among ties, so donors are compared only where one donor
-is nearest. Distances, tie counts, donor-subset statistics, constrained totals
-and fused values don't depend on the draw, and are always compared.
+is nearest. Distances, donor-subset statistics, constrained totals and fused
+values don't depend on the draw, and are always compared. So are tie counts,
+except with cosine and Mahalanobis distance: rounding splits some of their ties,
+and not the same ones in R. For those two, the donors within 1e-9 of the
+nearest are counted separately, and both tie counts must lie within that number.
 """
 
 from pathlib import Path
@@ -33,9 +36,28 @@ def _recorded(call, by_class):
         yield rec, don, match_vars, CASES.loc[case], r.set_index("rec").loc[rec.index]
 
 
+def _near_ties(rec, don, by_class, option):
+    """How many donors are within 1e-9 of each recipient's nearest one."""
+    counts = pd.Series(0, index=rec.index)
+    for g, r in rec.groupby(rec["g"] if by_class else np.zeros(len(rec))):
+        x, y = (f[f["g"] == g] if by_class else f for f in (r, don))
+        x, y = (f.drop(columns="g").to_numpy() for f in (x, y))
+        if option == "cosine":
+            lengths = [np.linalg.norm(a, axis=1, keepdims=True) for a in (x, y)]
+            u, v = (a / np.where(n == 0, 1, n) for a, n in zip((x, y), lengths))
+            dist = 1 - u @ v.T
+            dist[(lengths[0] == 0) & (lengths[1] == 0).T] = 0
+        else:
+            inverse = np.linalg.inv(np.atleast_2d(np.cov(np.vstack([x, y]).T)))
+            diff = x[:, None] - y[None]
+            dist = np.sqrt(np.einsum("ijp,pq,ijq->ij", diff, inverse, diff))
+        counts[r.index] = (dist <= dist.min(axis=1, keepdims=True) + 1e-9).sum(axis=1)
+    return counts.to_numpy()
+
+
 def test_every_call_was_recorded():
     n = R.groupby(["call", "by_class"])["case"].nunique()
-    assert len(n) == 2 * (4 + 4 + 5 + 2) + 1
+    assert len(n) == 2 * (5 + 5 + 5 + 2 + 1)
     mahalanobis = n.index.get_level_values("call").str.contains("Mahalanobis")
     assert (n[~mahalanobis] == len(CASES)).all()
     # R can't solve a class with too few records for a covariance matrix.
@@ -46,15 +68,23 @@ def test_every_call_was_recorded():
 def test_matches_r(call, by_class):
     kind, _, option = call.partition(" ")
     don_class = "g" if by_class else None
+    compared = 0  # recipients with one nearest donor
     for rec, don, match_vars, case, r in _recorded(call, by_class):
         if kind == "nnd":
             out = nnd_hotdeck(rec, don, match_vars, don_class, option)
             np.testing.assert_allclose(out["dist.rd"], r["dist"], **close)
-            if option != "Mahalanobis":  # rounding decides its near-ties
-                np.testing.assert_array_equal(out["noad"], r["noad"])
-                one = r["noad"].to_numpy() == 1
-                chosen = out["mtc.ids"]["don.id"].to_numpy()
-                np.testing.assert_array_equal(chosen[one], r["don"].to_numpy()[one])
+            near = r["noad"].to_numpy()
+            if option in ("cosine", "Mahalanobis"):
+                frames = (f[[*match_vars, "g"]] for f in (rec, don))
+                near = _near_ties(*frames, by_class, option)
+                assert (r["noad"].to_numpy() <= near).all()
+                assert (out["noad"] <= near).all()
+            else:
+                np.testing.assert_array_equal(out["noad"], near)
+            one = near == 1
+            compared += one.sum()
+            chosen = out["mtc.ids"]["don.id"].to_numpy()
+            np.testing.assert_array_equal(chosen[one], r["don"].to_numpy()[one])
         elif kind == "constrained":
             cap = int(case["cap"])
             out = nnd_hotdeck(
@@ -90,3 +120,5 @@ def test_matches_r(call, by_class):
             fused = create_fused(rec, don, ids, ["z"], True, match_vars)
             np.testing.assert_array_equal(fused["z"], r["dist"])
             np.testing.assert_allclose(fused["a.don"], r["min"], **close)
+    if kind == "nnd":
+        assert compared >= 50

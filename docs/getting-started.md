@@ -83,9 +83,9 @@ py-statmatch supports various distance metrics:
 
 - `"euclidean"` (default): Standard Euclidean distance
 - `"manhattan"`: City-block distance
-- `"mahalanobis"`: Accounts for variable correlations
+- `"mahalanobis"`: Accounts for variable correlations; stops if the variables are collinear
 - `"minimax"`: Maximum absolute difference
-- `"cosine"`: Cosine distance (undefined for an all-zero record)
+- `"cosine"`: Cosine distance (1 from an all-zero record to any other, as in R)
 
 ### Donation Classes
 
@@ -99,6 +99,9 @@ result = nnd_hotdeck(
     don_class="region",  # Match only within same region
 )
 ```
+
+A donor whose class is missing is never used. A recipient whose class is missing
+is an error.
 
 ### Constrained Matching
 

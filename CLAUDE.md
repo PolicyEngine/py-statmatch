@@ -39,7 +39,7 @@ python -m build
 
 ## CI Workflows
 
-- **Push to main**: Runs lint, tests (Python 3.13), and deploys docs to GitHub Pages
+- **Push to main**: Runs lint, tests (Python 3.13), and a docs build. GitHub Pages serves the Markdown in `docs/` on `main`, not the built book
 - **Pull requests**: Runs lint, tests, and validates changelog entry
 
 PRs require a `changelog_entry.yaml` file describing the change.
@@ -51,8 +51,10 @@ The package follows a simple structure:
 - `statmatch/nnd_hotdeck.py` - Core implementation of Nearest Neighbor Distance Hot Deck matching
   - `nnd_hotdeck()` - Main public API function
   - `_nearest()` - Nearest donor per recipient, with the tie rule
-  - `_constrained_matching()` - Constrained matching (exact assignment), preferring higher-weight donors only among equally good assignments
+  - `_distance_matrix()` - Distances for every hot deck and `bayesian_match`; NaN to and from records with missing or infinite values
+  - `_constrained_matching()` - Constrained matching (exact assignment). Weights affect it only under `tie_break="first"`, as in 0.1.0
   - `_weighted_standardize()` - Imported by PolicyEngine/imputation-paper; keep its name and arithmetic
+- `statmatch/_ids.py` - Donation classes and index labels, compared as Python objects so large integers stay exact
 - `statmatch/create_fused.py` - Donates variables by the index labels in `mtc.ids`
 
 ### Key Concepts

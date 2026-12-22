@@ -820,7 +820,8 @@ def match_diagnostics(
     >>> diag = match_diagnostics(result, data_rec, data_don, ['x1', 'x2'])
     >>> print(diag.summary())
     >>> balance = diag.balance_table()
-    >>> fig = diag.love_plot()
+    >>> table = diag.balance_table()
+    >>> fig = love_plot(table["smd_before"].to_dict(), table["smd_after"].to_dict())
     """
     return MatchDiagnostics(
         result=result,

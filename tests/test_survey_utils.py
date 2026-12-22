@@ -297,24 +297,25 @@ class TestWeightedMatching:
         assert "dist.rd" in result
         assert len(result["dist.rd"]) == len(recipient_data)
 
-    def test_weights_affect_constrained_matching(self, weighted_sample_data):
-        """Weighted constrained matching should favor higher-weight donors."""
+    def test_weights_affect_constrained_matching_through_scaling(
+        self, weighted_sample_data
+    ):
+        """Weights change how variables are scaled, and nothing else."""
         donor_data, recipient_data, _, _ = weighted_sample_data
-
-        # Create extreme weights: one donor has very high weight
         don_weights = np.ones(len(donor_data))
-        don_weights[0] = 100.0  # First donor has very high weight
-
-        result_weighted = nnd_hotdeck(
+        don_weights[0] = 100.0
+        kwargs = dict(
             data_rec=recipient_data,
             data_don=donor_data,
             match_vars=["x1", "x2"],
-            don_weights=don_weights,
-            dist_fun="euclidean",
             constr_alg="hungarian",
             k=2,
         )
-
-        # With high weight, donor 0 should be used more often (if it's close)
-        # This is a probabilistic test, so we just check it runs
-        assert len(result_weighted["noad.index"]) == len(recipient_data)
+        plain = nnd_hotdeck(standardize=True, **kwargs)
+        weighted = nnd_hotdeck(standardize=True, don_weights=don_weights, **kwargs)
+        assert not np.allclose(plain["dist.rd"], weighted["dist.rd"])
+        with pytest.warns(UserWarning, match="don_weights has no effect"):
+            ignored = nnd_hotdeck(don_weights=don_weights, **kwargs)
+        np.testing.assert_array_equal(
+            ignored["noad.index"], nnd_hotdeck(**kwargs)["noad.index"]
+        )

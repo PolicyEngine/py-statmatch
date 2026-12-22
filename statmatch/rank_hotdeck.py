@@ -11,7 +11,8 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
 
-from statmatch._ids import match_ids
+from statmatch._ids import class_blocks, match_ids
+from statmatch.nnd_hotdeck import _weight_vector
 
 
 def rank_nnd_hotdeck(
@@ -99,6 +100,10 @@ def rank_nnd_hotdeck(
     if weight_don is not None and weight_don not in data_don.columns:
         raise ValueError(f"Weight variable '{weight_don}' not found in donor data")
 
+    x_rec, x_don = data_rec[var_rec], data_don[var_don]
+    if x_rec.isna().any() or x_don.isna().any():
+        raise ValueError("The variables to rank must not have missing values")
+
     # Initialize results
     n_rec = len(data_rec)
     n_don = len(data_don)
@@ -107,63 +112,28 @@ def rank_nnd_hotdeck(
     distances = np.zeros(n_rec)
     noad = np.zeros(n_rec, dtype=int)
 
-    if don_class is not None:
-        # Process each donation class separately
-        rec_classes = data_rec[don_class].values
-        don_classes = data_don[don_class].values
-        unique_classes = np.unique(rec_classes)
+    # Double precision whatever the column's type, so that a sum of weights
+    # doesn't lose the small ones and create ties
+    w_rec, w_don = np.ones(n_rec), np.ones(n_don)
+    if weight_rec is not None:
+        w_rec = _weight_vector(data_rec[weight_rec], n_rec, weight_rec)
+    if weight_don is not None:
+        w_don = _weight_vector(data_don[weight_don], n_don, weight_don)
 
-        for cls in unique_classes:
-            if keep_t:
-                print(f"Processing donation class: {cls}")
-
-            # Get indices for this class
-            rec_mask = rec_classes == cls
-            don_mask = don_classes == cls
-
-            if not np.any(don_mask):
-                raise ValueError(f"No donors found for class '{cls}'")
-
-            rec_indices = np.where(rec_mask)[0]
-            don_global_indices = np.where(don_mask)[0]
-
-            # Extract data for this class
-            x_rec = data_rec.loc[rec_mask, var_rec].values
-            x_don = data_don.loc[don_mask, var_don].values
-
-            # Get weights if specified
-            w_rec = None
-            w_don = None
-            if weight_rec is not None:
-                w_rec = data_rec.loc[rec_mask, weight_rec].values
-            if weight_don is not None:
-                w_don = data_don.loc[don_mask, weight_don].values
-
-            # Perform matching within class
-            cls_don_indices, cls_distances, cls_noad = _rank_nnd_match(
-                x_rec, x_don, w_rec, w_don, constrained, constr_alg
-            )
-
-            # Store results, converting local indices to global
-            for i, rec_idx in enumerate(rec_indices):
-                donor_indices[rec_idx] = don_global_indices[cls_don_indices[i]]
-                distances[rec_idx] = cls_distances[i]
-                noad[rec_idx] = cls_noad[i]
-    else:
-        # No donation classes - match all recipients to all donors
-        x_rec = data_rec[var_rec].values
-        x_don = data_don[var_don].values
-
-        w_rec = None
-        w_don = None
-        if weight_rec is not None:
-            w_rec = data_rec[weight_rec].values
-        if weight_don is not None:
-            w_don = data_don[weight_don].values
-
-        donor_indices, distances, noad = _rank_nnd_match(
-            x_rec, x_don, w_rec, w_don, constrained, constr_alg
+    for label, rec_idx, don_idx in class_blocks(
+        data_rec, data_don, don_class, in_order=True
+    ):
+        if keep_t and don_class is not None:
+            print(f"Processing donation class: {label}")
+        local, distances[rec_idx], noad[rec_idx] = _rank_nnd_match(
+            x_rec.iloc[rec_idx].to_numpy(),
+            x_don.iloc[don_idx].to_numpy(),
+            w_rec[rec_idx],
+            w_don[don_idx],
+            constrained,
+            constr_alg,
         )
+        donor_indices[rec_idx] = don_idx[local]
 
     # Create results dictionary
     results = {
@@ -204,6 +174,8 @@ def _weighted_ecdf(x: np.ndarray, w: Optional[np.ndarray] = None) -> np.ndarray:
     # Compute cumulative weights
     cum_weights = np.cumsum(w_sorted)
     total_weight = cum_weights[-1]
+    if total_weight == 0:
+        raise ValueError("Weights must not all be zero")
 
     # ECDF values at sorted positions
     ecdf_sorted = cum_weights / total_weight

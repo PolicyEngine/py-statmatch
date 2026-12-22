@@ -138,12 +138,33 @@ EXCEPTIONS = {
         ([1], [0.04999999701976776]),
         ([0], [0.05000000074505806]),
     ),
-    "undefined distance": (
+    "missing float16": (
+        _x([NAN], "f2"),
+        _x([0.2, 0.1], "f2"),
+        {},
+        ([1], [0.04992675781250001]),
+        ([0], [0.04998779296875]),
+    ),
+    "all-zero record": (
         _x([1]),
         _x([0, 1]),
         dict(dist_fun="cosine"),
         ([0], [NAN]),
         ([1], [0]),
+    ),
+    "infinite value": (
+        _x([1]),
+        _x([np.inf, 5]),
+        dict(dist_fun="cosine"),
+        ([0], [NAN]),
+        ([1], [0]),
+    ),
+    "collinear variables": (
+        _x([0], y=[0.0]),
+        _x([0, 1], y=[0.0, 1.0]),
+        dict(dist_fun="mahalanobis"),
+        ([0], [0]),
+        "collinear",
     ),
     "unknown metric": (
         _x([0]),
@@ -166,11 +187,12 @@ EXCEPTIONS = {
 @pytest.mark.filterwarnings("ignore:Missing values", "ignore:w_don is deprecated")
 def test_documented_exceptions_to_the_legacy_settings(name):
     rec, don, kwargs, pinned, now = EXCEPTIONS[name]
+    match_vars = [c for c in rec.columns if c != "g"]
     if isinstance(now, str):
         with pytest.raises(ValueError, match=now):
-            nnd_hotdeck(rec, don, ["x"], **LEGACY, **kwargs)
+            nnd_hotdeck(rec, don, match_vars, **LEGACY, **kwargs)
         return
-    out = nnd_hotdeck(rec, don, ["x"], **LEGACY, **kwargs)
+    out = nnd_hotdeck(rec, don, match_vars, **LEGACY, **kwargs)
     assert out["noad.index"].tolist() == now[0]
     np.testing.assert_allclose(out["dist.rd"], now[1], rtol=1e-9)
     assert not (

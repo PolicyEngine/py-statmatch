@@ -4,6 +4,8 @@ from typing import List, Optional
 import numpy as np
 import pandas as pd
 
+from statmatch._ids import is_missing
+
 
 def create_fused(
     data_rec: pd.DataFrame,
@@ -54,6 +56,8 @@ def create_fused(
         If z_vars are not found in donor data.
         If dup_x=True but match_vars is not provided.
         If match_vars are not found in donor data.
+        If two donated variables would get the same name, or a ".don" name is
+        already a recipient variable.
 
     Examples
     --------
@@ -99,6 +103,14 @@ def create_fused(
         if missing_m:
             raise ValueError(f"Match variables {missing_m} not found in donor data")
 
+    # Two variables under one name would overwrite each other
+    don_names = [f"{var}.don" for var in match_vars] if dup_x else []
+    donated = list(z_vars) + don_names
+    clashes = {name for name in donated if donated.count(name) > 1}
+    clashes |= set(don_names) & set(data_rec.columns)
+    if clashes:
+        raise ValueError(f"Donated variables would overwrite {sorted(clashes)}")
+
     # Start with a copy of the recipient data
     result = data_rec.copy()
 
@@ -112,11 +124,9 @@ def create_fused(
         result[z_var] = _donate(data_rec, data_don, donor_positions, z_var)
 
     # If dup_x is True, also donate the matching variables with ".don" suffix
-    if dup_x and match_vars is not None:
-        for match_var in match_vars:
-            result[f"{match_var}.don"] = _donate(
-                data_rec, data_don, donor_positions, match_var
-            )
+    if dup_x:
+        for name, match_var in zip(don_names, match_vars):
+            result[name] = _donate(data_rec, data_don, donor_positions, match_var)
 
     return result
 
@@ -128,7 +138,7 @@ def _donor_positions(
     rec_labels = data_rec.index.tolist()
     don_labels = data_don.index.tolist()
     for name, labels in (("data_rec", rec_labels), ("data_don", don_labels)):
-        if any(_is_missing(label) for label in labels):
+        if any(is_missing(label) for label in labels):
             raise ValueError(
                 f"{name}'s index has missing labels, which can't identify a row "
                 "(a missing don.id marks a recipient with no donor)"
@@ -149,28 +159,28 @@ def _donor_positions(
             f"{len(unmatched)} recipients in data_rec are not in mtc_ids "
             f"(first: {unmatched[:5]}). mtc_ids must hold data_rec's index labels."
         )
-    unknown = [d for d in don_ids if not _is_missing(d) and d not in position]
+    unknown = [d for d in don_ids if not is_missing(d) and d not in position]
     if unknown:
         raise ValueError(
             f"{len(unknown)} donor ids in mtc_ids are not in data_don's index "
             f"(first: {unknown[:5]}). mtc_ids must hold data_don's index labels."
         )
     matched = (rec_id_to_don_id[r] for r in rec_labels)
-    return np.array([-1 if _is_missing(d) else position[d] for d in matched], dtype=int)
-
-
-def _is_missing(label) -> bool:
-    """Whether an index label is missing (None, NaN, NaT or pd.NA)."""
-    return bool(pd.api.types.is_scalar(label) and pd.isna(label))
+    return np.array([-1 if is_missing(d) else position[d] for d in matched], dtype=int)
 
 
 def _donate(data_rec, data_don, donor_positions, var) -> pd.Series:
     """Donor values of ``var`` in recipient order (missing where no donor)."""
     values = data_don[var].reset_index(drop=True)
-    if (donor_positions < 0).any() and values.dtype.kind in "iub":
-        # NumPy integers and booleans can't hold a missing value. Going
-        # through float would also round integers above 2**53.
-        values = values.convert_dtypes()
     donated = values.reindex(donor_positions)  # -1 is in no RangeIndex
+    if donated.dtype != values.dtype:
+        # This type can't hold a missing value, so pandas changed it, perhaps to
+        # one that rounds large integers. Use a nullable type, or else objects.
+        if isinstance(values.dtype, pd.SparseDtype):
+            values = values.sparse.to_dense()
+        values = values.convert_dtypes()
+        donated = values.reindex(donor_positions)
+        if donated.dtype != values.dtype:
+            donated = values.astype(object).reindex(donor_positions)
     donated.index = data_rec.index
     return donated

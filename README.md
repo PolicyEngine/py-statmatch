@@ -162,20 +162,21 @@ result = propensity_hotdeck(
 ### Match Quality Diagnostics
 
 ```python
-from statmatch import match_diagnostics
+from statmatch import love_plot, match_diagnostics
 
 diag = match_diagnostics(
     result=result, data_rec=recipients, data_don=donors, match_vars=["age", "income"]
 )
 
 # View balance table
-print(diag.balance_table())
+balance = diag.balance_table()
+print(balance)
 
 # Generate HTML report
 diag.to_html("match_report.html")
 
-# Love plot visualization
-diag.love_plot()
+# Love plot of balance before and after matching
+love_plot(balance["smd_before"].to_dict(), balance["smd_after"].to_dict())
 ```
 
 ## Documentation

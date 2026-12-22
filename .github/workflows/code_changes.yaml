@@ -24,8 +24,6 @@ jobs:
 
   documentation:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write  # the deploy step pushes the built site to gh-pages
     steps:
       - uses: actions/checkout@v4
       
@@ -43,13 +41,3 @@ jobs:
         run: |
           cd docs
           jupyter-book build --html
-        env:
-          # The site is served under /py-statmatch on GitHub Pages.
-          BASE_URL: /py-statmatch
-      
-      - name: Deploy to GitHub Pages
-        uses: peaceiris/actions-gh-pages@v3
-        if: github.ref == 'refs/heads/main'
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./docs/_build/html

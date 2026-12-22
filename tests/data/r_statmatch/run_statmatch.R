@@ -6,6 +6,7 @@
 # Output: r_output.csv, one row per recipient and call. Where R draws a donor at
 # random, only the distance and the counts are comparable.
 suppressMessages({library(proxy); library(lpSolve)})
+set.seed(20261221)
 src <- commandArgs(trailingOnly = TRUE)
 if (length(src) == 1) {
   for (f in list.files(file.path(src, "R"), "[.][Rr]$", full.names = TRUE)) source(f)
@@ -31,7 +32,7 @@ for (i in seq_len(nrow(cases))) {
   rownames(r) <- r$id; rownames(d) <- d$id
   for (by in c(FALSE, TRUE)) {
     g <- if (by) "g" else NULL
-    for (f in c("Manhattan", "Euclidean", "minimax", "Mahalanobis")) {
+    for (f in c("Manhattan", "Euclidean", "minimax", "cosine", "Mahalanobis")) {
       # R stops on a singular covariance matrix.
       o <- tryCatch(quiet(NND.hotdeck(r, d, v, don.class = g, dist.fun = f)), error = function(e) NULL)
       if (is.null(o) || anyNA(unlist(o$dist.rd))) { stopifnot(f == "Mahalanobis"); next }
@@ -51,10 +52,10 @@ for (i in seq_len(nrow(cases))) {
       o <- quiet(rankNND.hotdeck(r, d, "a", don.class = g, weight.rec = wt, weight.don = wt))
       put(paste("rank", w), by, o, o$dist.rd, o$noad)
     }
+    o <- quiet(NND.hotdeck(r, d, v, don.class = g))
+    fused <- create.fused(r, d, o$mtc.ids, z.vars = "z", dup.x = TRUE, match.vars = v)
+    put("fused", by, o, fused$z, NA, list(min = fused$a.don, max = NA, sd = NA, cut = NA))
   }
-  o <- quiet(NND.hotdeck(r, d, v))
-  fused <- create.fused(r, d, o$mtc.ids, z.vars = "z", dup.x = TRUE, match.vars = v)
-  put("fused", FALSE, o, fused$z, NA, list(min = fused$a.don, max = NA, sd = NA, cut = NA))
 }
 out <- do.call(rbind, rows)
 for (col in c("dist", "min", "max", "sd", "cut")) out[[col]] <- signif(out[[col]], 13)

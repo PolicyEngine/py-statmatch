@@ -1,8 +1,8 @@
 """Implementation of NND.hotdeck (Nearest Neighbor Distance Hot Deck) matching."""
 
-import math
 import operator
 import warnings
+from functools import partial
 from typing import Dict, List, Optional, Union
 
 import numpy as np
@@ -10,11 +10,16 @@ import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
+from statmatch._ids import class_blocks
 from statmatch._random import RandomState, resolve_rng
 
 _TIE_BREAKS = ("random", "first")
 _STANDARDIZE = (True, False, "if_weighted")
 _CONSTR_ALGS = ("hungarian", "lpsolve")
+# Variables whose smallest singular value is this small next to the largest are
+# collinear. R stops at about the same point, where its covariance matrix is
+# singular to double precision.
+_COLLINEAR = np.sqrt(np.finfo(float).eps)
 _METRICS = {
     "euclidean": "euclidean",
     "manhattan": "cityblock",
@@ -46,9 +51,9 @@ def nnd_hotdeck(
     Implement the Nearest Neighbor Distance Hot Deck (NND.hotdeck) method.
 
     Each recipient is matched to the donor at the smallest distance on the
-    matching variables, optionally within donation classes, or, with
-    ``constr_alg``, to the assignment of least total distance in which no
-    donor is used more than ``k`` times.
+    matching variables, optionally within donation classes. With
+    ``constr_alg``, recipients are instead matched together, at the least
+    total distance in which no donor is used more than ``k`` times.
 
     Parameters
     ----------
@@ -65,8 +70,8 @@ def nnd_hotdeck(
     dist_fun : str, default="euclidean"
         Distance function: "euclidean", "manhattan", "mahalanobis",
         "minimax" (or "chebyshev") or "cosine", in any case. R's StatMatch
-        defaults to Manhattan. A donor whose distance is undefined (NaN, such
-        as the cosine distance to an all-zero record) is never chosen.
+        defaults to Manhattan. Mahalanobis distance raises an error when the
+        matching variables are collinear, as in R.
     cut_don : None
         Not implemented in ``nnd_hotdeck``; passing a value raises
         ``NotImplementedError``. ``rand_hotdeck`` implements donor cuts.
@@ -86,21 +91,21 @@ def nnd_hotdeck(
         Survey weights for recipient units. Used only when the matching
         variables are standardized (see ``standardize``).
     don_weights : Optional[Union[np.ndarray, List[float]]], default=None
-        Survey weights for donor units, finite and not negative. They choose
-        among equally good matches and never buy a worse one. Without
-        ``constr_alg``, a donor is drawn among those at the smallest distance
-        with probability proportional to its weight (as R's
-        ``RANDwNND.hotdeck`` does with ``cut.don = "min"`` and
-        ``weight.don``). With ``constr_alg``, among the assignments of least
-        total distance, one that uses higher-weight donors is preferred. Also
-        used when the matching variables are standardized.
+        Survey weights for donor units, finite and not negative. A donor is
+        drawn among those at the smallest distance with probability
+        proportional to its weight (as R's ``RANDwNND.hotdeck`` does with
+        ``cut.don = "min"`` and ``weight.don``). Also used when the matching
+        variables are standardized. With ``constr_alg`` nothing is drawn, so
+        weights matter only through standardization, and a warning says so
+        when they have no effect.
     tie_break : {"random", "first"}, default="random"
         How to choose among donors at the same smallest distance. "random"
         draws one, as R's ``NND.hotdeck`` does, weighted by ``don_weights``
         when given. "first" takes the first in donor order, as py-statmatch
         0.1.0 did. With ``constr_alg`` nothing is drawn, and "first" only
-        restores 0.1.0's weight penalty, which adds up to 1e-10 to each
-        distance and so can pass over a donor closer by less than that.
+        restores 0.1.0's preference for higher-weight donors: it adds up to
+        1e-10 to each distance, and so can pass over a donor that is closer
+        by less than that.
     standardize : {False, True, "if_weighted"}, default=False
         Whether to standardize the matching variables before computing
         distances, by their pooled (recipient and donor) means and standard
@@ -188,6 +193,7 @@ def nnd_hotdeck(
     n_rec = len(data_rec)
     n_don = len(data_don)
 
+    weighted = don_weights is not None
     rec_weights = _weight_vector(rec_weights, n_rec, "rec_weights")
     don_weights = _weight_vector(don_weights, n_don, "don_weights")
 
@@ -196,8 +202,15 @@ def nnd_hotdeck(
     rec_data, don_data = _fill_missing(rec_data, don_data)
 
     if _use_standardization(standardize, rec_weights, don_weights):
+        both = _to_unit_scale(np.vstack([rec_data, don_data]), axis=0)
         rec_data, don_data = _weighted_standardize(
-            rec_data, don_data, rec_weights, don_weights
+            both[:n_rec], both[n_rec:], rec_weights, don_weights
+        )
+    elif constrained and weighted and tie_break == "random":
+        warnings.warn(
+            "don_weights has no effect on constrained matching without standardize.",
+            UserWarning,
+            stacklevel=2,
         )
 
     rng = resolve_rng(random_state) if tie_break == "random" else None
@@ -206,7 +219,7 @@ def nnd_hotdeck(
     distances = np.zeros(n_rec)
     noad = np.zeros(n_rec, dtype=int)
 
-    for rec_idx, don_idx in _blocks(data_rec, data_don, don_class):
+    for _, rec_idx, don_idx in class_blocks(data_rec, data_don, don_class):
         dist_matrix = _distance_matrix(rec_data[rec_idx], don_data[don_idx], dist_fun)
         if constrained:
             if len(rec_idx) > k * len(don_idx):
@@ -272,7 +285,7 @@ def _fill_missing(rec_data, don_data):
         return rec_data, don_data
     warnings.warn(
         "Missing values in the matching variables were replaced by pooled "
-        "column means. R's StatMatch stops on missing distances instead.",
+        "column means, which R's StatMatch doesn't do.",
         UserWarning,
         stacklevel=3,
     )
@@ -295,53 +308,108 @@ def _use_standardization(standardize, rec_weights, don_weights) -> bool:
     return bool(standardize)
 
 
-def _blocks(data_rec, data_don, don_class):
-    """Yield (recipient positions, donor positions) for each matching block."""
-    if don_class is None:
-        yield np.arange(len(data_rec)), np.arange(len(data_don))
-        return
-    rec_classes = data_rec[don_class].to_numpy()
-    don_classes = data_don[don_class].to_numpy()
-    for cls in pd.unique(rec_classes):
-        rec_idx = np.flatnonzero(rec_classes == cls)
-        don_idx = np.flatnonzero(don_classes == cls)
-        if don_idx.size == 0:
-            raise ValueError(f"No donors found for class '{cls}'")
-        yield rec_idx, don_idx
-
-
 def _distance_matrix(rec_data, don_data, dist_fun) -> np.ndarray:
     """Distances between every recipient (rows) and donor (columns)."""
     name = dist_fun.lower()
     if name not in _METRICS:
         raise ValueError(f"dist_fun must be one of {tuple(_METRICS)}, got {dist_fun!r}")
-    if name == "mahalanobis":
-        inv_cov = _inverse_covariance(np.vstack([rec_data, don_data]))
-        dist = cdist(rec_data, don_data, metric="mahalanobis", VI=inv_cov)
-        # Between complete records, NaN is a square rounded to just below zero.
-        complete = np.logical_and.outer(
-            np.isfinite(rec_data).all(axis=1), np.isfinite(don_data).all(axis=1)
-        )
-        dist[complete & np.isnan(dist) & np.isfinite(inv_cov).all()] = 0
+    metric = {"mahalanobis": _mahalanobis, "cosine": _cosine}.get(
+        name, partial(_length, metric=_METRICS[name])
+    )
+    return _between_complete_records(rec_data, don_data, metric)
+
+
+def _between_complete_records(rec_data, don_data, metric) -> np.ndarray:
+    """
+    Apply ``metric`` to the records without missing or infinite values.
+
+    Distances to and from the other records are NaN. Metrics disagree about a
+    missing value (SciPy's Chebyshev distance ignores it), and one would spoil a
+    range or covariance taken over all records, so ``metric`` never sees any.
+    """
+    rec_ok = np.isfinite(rec_data).all(axis=1)
+    don_ok = np.isfinite(don_data).all(axis=1)
+    if not (rec_ok.all() and don_ok.all()):
+        dist = np.full((len(rec_data), len(don_data)), np.nan)
+        if rec_ok.any() and don_ok.any():
+            dist[np.ix_(rec_ok, don_ok)] = _between_complete_records(
+                rec_data[rec_ok], don_data[don_ok], metric
+            )
         return dist
-    return cdist(rec_data, don_data, metric=_METRICS[name])
+    with np.errstate(all="ignore"):
+        dist = metric(rec_data, don_data)
+    if not np.isfinite(dist).all():
+        raise ValueError(
+            "Some distances are too large to represent. Rescale the matching variables."
+        )
+    return dist
 
 
-def _inverse_covariance(data) -> np.ndarray:
+def _to_unit_scale(data, axis) -> np.ndarray:
     """
-    Inverse covariance matrix of the columns of ``data``.
+    Divide columns (axis 0), rows (axis 1) or all data (None) to at most 1 in size.
 
-    Inverts the correlation matrix and scales back, so a variable's units don't
-    matter. Constant and collinear variables, where R stops, get the
-    pseudo-inverse: they add nothing to distances between records in ``data``.
+    It divides by powers of two, which changes no digit of the data. A distance
+    computed from the result is the same, but its squares can't overflow or vanish.
     """
-    cov = np.atleast_2d(np.cov(data.T))
-    if not np.isfinite(cov).all():
-        return np.full_like(cov, np.nan)
-    sd = np.sqrt(np.diag(cov))
-    sd[np.ptp(data, axis=0) == 0] = 1
-    scale = np.outer(sd, sd)
-    return np.linalg.pinv(cov / scale, rcond=1e-12, hermitian=True) / scale
+    size = np.abs(np.where(np.isfinite(data), data, 0)).max(axis=axis, keepdims=True)
+    return np.ldexp(data, -np.frexp(size)[1])
+
+
+def _length(rec_data, don_data, metric) -> np.ndarray:
+    """Distances that scale with the data: Euclidean, Manhattan and minimax."""
+    size = max(np.abs(rec_data).max(), np.abs(don_data).max())
+    exponent = np.frexp(size)[1]
+    rec_data, don_data = (np.ldexp(x, -exponent) for x in (rec_data, don_data))
+    return np.ldexp(cdist(rec_data, don_data, metric=metric), exponent)
+
+
+def _cosine(rec_data, don_data) -> np.ndarray:
+    """Cosine distances. As in R, an all-zero record is at 1 from any other."""
+    rec_data, don_data = (_to_unit_scale(x, axis=1) for x in (rec_data, don_data))
+    dist = cdist(rec_data, don_data, metric="cosine")
+    zero_rec = ~rec_data.any(axis=1)
+    zero_don = ~don_data.any(axis=1)
+    dist[zero_rec[:, None] != zero_don] = 1
+    dist[zero_rec[:, None] & zero_don] = 0
+    return dist
+
+
+def _mahalanobis(rec_data, don_data) -> np.ndarray:
+    """
+    Mahalanobis distances, for the covariance of both data sets together.
+
+    R inverts the covariance matrix. This takes the singular value decomposition
+    of the data instead, which keeps twice as many digits when variables are
+    nearly collinear, and scales every variable first, so units don't matter.
+    A constant variable adds nothing to any distance, and is left out.
+    """
+    data = _to_unit_scale(np.vstack([rec_data, don_data]), axis=0)
+    data = data[:, np.ptp(data, axis=0) > 0]
+    rec_data, don_data = data[: len(rec_data)], data[len(rec_data) :]
+    squared = np.zeros((len(rec_data), len(don_data)))
+    if not data.size:
+        return squared
+
+    z = data - data[0]  # keeps the digits of a variable that hardly varies
+    z = z - z.mean(axis=0)
+    sd = z.std(axis=0, ddof=1)
+    _, s, vt = np.linalg.svd(z / sd, full_matrices=False)
+    if len(s) < data.shape[1] or s[-1] <= _COLLINEAR * s[0]:
+        raise ValueError(
+            "Mahalanobis distance is undefined: the matching variables are "
+            "collinear, or a donation class has too few records to tell."
+        )
+    # Differences times these weights, one column per axis, have unit covariance.
+    axes = vt.T / s * np.sqrt(len(data) - 1) / sd[:, None]
+    # Weight the differences, not the records: equal and opposite differences
+    # then give exactly equal distances, so ties survive, and none is negative.
+    for axis in axes.T:
+        along = np.zeros_like(squared)
+        for x_rec, x_don, weight in zip(rec_data.T, don_data.T, axis):
+            along += np.subtract.outer(x_rec, x_don) * weight
+        squared += along**2
+    return np.sqrt(squared)
 
 
 def _smallest_distances(dist_matrix) -> np.ndarray:
@@ -429,41 +497,17 @@ def _constrained_matching(
     """
     Donor of each recipient in the cheapest assignment using donors <= k times.
 
-    Among the assignments of least total distance, prefer the one that uses
-    higher-weight donors: each use of a donor is charged a small penalty that
-    falls with its weight, and the result stands only if its total distance is
-    still the least. If it stands, it also has the lowest total penalty of all
-    the least-distance assignments, since any other of them with a lower one
-    would have cost less overall. If it doesn't, the penalty was large enough
-    to buy a worse match, so try a smaller one.
+    Several assignments can share the least total distance. Which of them the
+    solver returns is arbitrary but repeatable, and doesn't depend on weights.
     """
     _smallest_distances(dist_matrix)  # every recipient needs a usable donor
     cost = np.where(np.isnan(dist_matrix), np.inf, dist_matrix)
-    top = don_weights.max()
-    penalty = 1 - don_weights / top if top > 0 else np.zeros(len(don_weights))
-
-    if tie_break == "first":  # as 0.1.0: one fixed penalty, unchecked
-        return _assign(cost, k, penalty * 1e-10)
-
-    best = _assign(cost, k)
-    if not penalty.any():
-        return best
-    rows = np.arange(len(cost))
-    least = math.fsum(cost[rows, best])
-    rounding = 4 * np.finfo(float).eps * least
-    scale = cost[np.isfinite(cost)].max() or 1.0
-    for size in (1e-6, 1e-8, 1e-10, 1e-12):
-        preferred = _assign(cost, k, penalty * size * scale)
-        if math.fsum(cost[rows, preferred]) <= least + rounding:
-            return preferred
-    return best
-
-
-def _assign(cost, k, penalty=0.0) -> np.ndarray:
-    """Donor of each recipient in the cheapest assignment, k uses per donor."""
+    if tie_break == "first" and don_weights.max() > 0:
+        # As 0.1.0 did: a small charge for each use of a lower-weight donor.
+        cost = cost + (1 - don_weights / don_weights.max()) * 1e-10
     n_rec, n_don = cost.shape
     try:
-        rows, cols = linear_sum_assignment(np.tile(cost + penalty, (1, k)))
+        rows, cols = linear_sum_assignment(np.tile(cost, (1, k)))
     except ValueError as error:
         raise ValueError(
             "No assignment gives every recipient a donor at a defined distance "

@@ -14,17 +14,25 @@ with what StatMatch 1.4.3 returned for the same data. Half the cases have many
 tied distances. R's output is stored in `tests/data/r_statmatch/`, so the test
 needs no R installation. With and without donation classes, it checks:
 
-- `nnd_hotdeck` with Manhattan, Euclidean, minimax and Mahalanobis distance: the
-  distances, the number of tied donors, and the donor where only one is nearest;
-- constrained `nnd_hotdeck`: the total distance, against R's lpSolve route;
+- `nnd_hotdeck` with Manhattan, Euclidean, minimax, cosine and Mahalanobis
+  distance: the distances, the number of tied donors, and the donor where only
+  one is nearest;
+- constrained `nnd_hotdeck` with the same distances: the total distance, against
+  R's lpSolve route;
 - `rand_hotdeck` with each `cut_don` rule: the number of donors it draws from,
   and the distance statistics;
 - `rank_nnd_hotdeck`, with and without weights: the distances and tie counts;
 - `create_fused`: the donated values.
 
 Distances match to a relative 1e-9. Where R draws a donor at random, the donor
-itself can't be compared. To record R's output again, run `make_cases.py` and
-`run_statmatch.R` in that folder.
+itself can't be compared. Rounding splits some ties under cosine and Mahalanobis
+distance, and not always the same ones in R. For those two, the test checks that
+neither tie count exceeds the number of donors within 1e-9 of the nearest, and
+compares donors where only one is that close. R stops where a donation class has
+too few records for Mahalanobis distance, so those classes aren't compared.
+
+To record R's output again, run `make_cases.py` and `run_statmatch.R` in that
+folder.
 
 ### Other functions: not verified in CI
 
@@ -66,19 +74,21 @@ source and by running both on the same data.
 | `nnd_hotdeck` default distance | Manhattan | Euclidean (`dist_fun="manhattan"` for R's) |
 | Ties in `nnd_hotdeck` | Random draw | Random draw (`tie_break="random"`), weighted by `don_weights` when given |
 | Standardizing matching variables | Never, for Euclidean or Manhattan | Never by default. `standardize=True` always does, weighted by `rec_weights` and `don_weights`; `"if_weighted"` does when either varies |
-| Survey weights in `nnd_hotdeck` | None | Choose among tied donors, and among constrained assignments of the same least total distance; also used in standardization |
+| Survey weights in `nnd_hotdeck` | None | Weight the draw among tied donors, and the scaling when standardizing. Constrained matching draws nothing, so there they matter only for scaling |
 | Constrained matching, `k` | Honoured with lpSolve; the Hungarian route uses each donor once | Honoured by both names. `"hungarian"` and `"lpsolve"` run the same SciPy assignment solver |
 | Missing matching values, several matching variables | Manhattan and Euclidean distance skip the missing variables and scale up the rest, so the record can still match | `nnd_hotdeck` fills with pooled column means and warns. `rand_hotdeck` leaves the donor out, and stops if a recipient has no other |
-| Missing matching values, one matching variable | `RANDwNND.hotdeck` leaves the donor out. `NND.hotdeck` returns no donor for any recipient that has a missing distance, and stops if all are missing | As above |
-| Undefined distances, as with cosine and an all-zero record | As for one matching variable | Never chosen; stops when a recipient has no donor at a defined distance |
-| Mahalanobis distance with constant or collinear variables | Stops | Uses the pseudo-inverse of the covariance matrix |
+| Missing matching values, one matching variable | `RANDwNND.hotdeck` leaves the donor out, but stops when a rule that takes a set number of donors (`"rot"`, `"span"` or `"exact"`) runs out of defined distances. `NND.hotdeck` returns no donor for any recipient that has a missing distance, and stops if all are missing | As above. `rand_hotdeck` draws from the donors that remain |
+| Mahalanobis distance with a constant variable | Stops | Leaves the variable out: it adds nothing to any distance |
+| Mahalanobis distance with collinear variables | Stops when the covariance matrix is singular to double precision, which very different units can also cause. Just short of that, distances lose digits | Stops when the variables, once scaled, are collinear to about 8 digits. Units don't matter, and distances keep more digits near that point, because they come from the data's singular value decomposition instead of the covariance matrix |
 | Output order with donation classes | Grouped by class | Original recipient order |
 | `noad` in `nnd_hotdeck` | Number of donors at the smallest distance | Same (`noad`); `noad.index` holds the donor positions |
 | `sd` in `rand_hotdeck`'s `sum.dist` | Sample standard deviation | Population standard deviation |
-| `k` beyond the number of donors in `rand_hotdeck` | Stops with `cut.don="exact"`, or with a `"span"` outside (0, 1] | Uses every donor |
+| `k` beyond the number of donors in `rand_hotdeck` | Stops with `cut.don="exact"`, or with a `"span"` above 1 | Uses every donor |
+| `k` that isn't a whole number, with `cut.don="exact"` | Rounded down | Stops |
+| Negative `k.dist` in `rand_hotdeck` | Warns and returns no donor | Stops |
 | Ties in `rank_nnd_hotdeck` | Random draw | The i-th recipient takes tied donor i modulo their number |
 | Constrained `rank_nnd_hotdeck` with more recipients than donors | Allowed with lpSolve, reusing donors | Stops |
-| A `z_vars` name that the recipients already have, in `create_fused` | Both columns are kept, under the same name | The donated values replace the recipients' |
+| A `z_vars` name that the recipients already have, in `create_fused` | Both columns are kept, under the same name | The donated values replace the recipients'. Two donated variables under one name are an error |
 | Unmatched recipients in `create_fused` | Missing | Missing; integer and boolean variables become pandas' nullable types, so large integers stay exact |
 
 ### Reproducing py-statmatch 0.1.0
@@ -95,11 +105,14 @@ differed from the others. These calls are the exceptions:
   now act as `don_weights` and `rec_weights`, and `cut_don` raises an error.
 - **With Mahalanobis distance.** 0.1.0 added 1e-6 to each variable's variance,
   which distorted distances when a variable's units were small. It also failed
-  on a single matching variable.
-- **With missing values in float32 columns.** 0.1.0 computed the column means in
-  float32.
-- **With undefined distances**, such as the cosine distance to an all-zero
-  record. 0.1.0 could choose a donor at an undefined distance.
+  on a single matching variable, and accepted collinear ones.
+- **With missing values in columns narrower than float64**, such as float32 or
+  float16. 0.1.0 computed the column means in the narrower type.
+- **With cosine distance and an all-zero record.** 0.1.0 left the distance
+  undefined, and could choose a donor at it.
+- **With infinite values, or values so large or small that their squares
+  overflow or vanish** (around 1e150 or 1e-150). 0.1.0 could choose a donor at an
+  infinite or undefined distance, or treat every donor as tied.
 - **With an unknown `dist_fun` or `constr_alg`, empty `match_vars`, or weights
   that are negative or not finite.** These now raise errors. 0.1.0 used Euclidean
   distance or a greedy match without saying so.
@@ -185,17 +198,27 @@ This provides better matching when variables have different scales or non-linear
 When donors are scarce or you want to limit reuse:
 
 ```python
-nnd_hotdeck(..., k=1, constr_alg="hungarian")  # each donor used at most once
-nnd_hotdeck(..., k=3, constr_alg="hungarian")  # at most three times
+from statmatch import nnd_hotdeck
+
+result = nnd_hotdeck(
+    data_rec=recipients,
+    data_don=donors,
+    match_vars=["age", "income"],
+    k=1,  # each donor used at most once
+    constr_alg="hungarian",
+)
 ```
 
-This finds the assignment of least total distance in which no donor is used more
-than `k` times. `constr_alg="lpsolve"` is accepted for R users and runs the same
-exact solver, SciPy's `linear_sum_assignment`.
+This finds an assignment of least total distance in which no donor is used more
+than `k` times. The total is the least up to floating-point rounding.
+`constr_alg="lpsolve"` is accepted for R users and runs the same solver, SciPy's
+`linear_sum_assignment`.
 
-When several assignments share the least total distance, `don_weights` chooses
-among them, in favour of higher-weight donors. It never trades distance for
-weight.
+Several assignments can share the least total distance. The solver returns one of
+them, always the same one for the same data. Weights don't affect which, and a
+warning says so if `don_weights` is given without `standardize`.
+`tie_break="first"` restores 0.1.0's preference for higher-weight donors, which
+adds up to 1e-10 to each distance.
 
 ## Distance Functions
 

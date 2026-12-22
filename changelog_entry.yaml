@@ -4,7 +4,7 @@
     - nnd_hotdeck tie_break ("random" or "first"), standardize (False, True or "if_weighted") and random_state arguments, and a noad output counting donors at the smallest distance, as in R.
     - random_state arguments for rand_hotdeck and mixed_mtc.
     - Property-based tests of the hot-deck invariants, and a fixture test that tie_break="first", standardize="if_weighted" reproduces commit 094a242 (tag imputation-paper-baseline), apart from the exceptions listed in the methodology docs.
-    - A test that the README and docs examples import real names and pass real arguments.
+    - A test that runs every Python example in the README and docs.
     - A test of the hot decks against recorded output from R's StatMatch 1.4.3, which runs without R.
     changed:
     - nnd_hotdeck draws at random among donors at the same smallest distance, as R's NND.hotdeck does (weighted by don_weights when given), instead of taking the first.
@@ -14,6 +14,12 @@
     - create_fused returns integer and boolean variables as nullable types when some recipients have no donor, instead of converting them to float or object.
     - Python 3.11 or later is required.
     - Merging to main no longer publishes to PyPI; publishing is manual.
+    - Merging to main no longer pushes a built site to gh-pages, which GitHub Pages doesn't serve (it serves the Markdown in docs/). The docs build remains as a check.
+    - Constrained nnd_hotdeck no longer prefers higher-weight donors, except with tie_break="first". The preference could buy a worse assignment. It warns when don_weights would have no effect.
+    - Mahalanobis distance leaves out constant variables and raises ValueError when variables are collinear, in nnd_hotdeck, rand_hotdeck, bayesian_match and mi_nnd_hotdeck.
+    - A recipient with a missing donation class, or a distance too large to represent, raises ValueError.
+    - rand_hotdeck raises ValueError when k is out of range for its cut_don rule, and rank_nnd_hotdeck when a ranked variable has missing values or weights are all zero.
+    - create_fused raises ValueError when two donated variables would get the same name, or a ".don" name is already a recipient variable.
     fixed:
     - Package discovery for git installs (explicit setuptools include of statmatch*).
     - nnd_hotdeck with don_class and constr_alg now enforces the donor-use cap k within each class.
@@ -22,14 +28,15 @@
     - mixed_mtc no longer reseeds NumPy's global generator.
     - The versioning workflow computes the version from every changelog bump instead of reading the first entry's version.
     - Missing matching values now warn when they are replaced by column means; w_don and w_rec map to don_weights and rec_weights with a deprecation warning; cut_don raises NotImplementedError instead of being ignored.
-    - Constrained matching uses don_weights only to choose among assignments with the least total distance; a weight can no longer buy a worse match.
-    - nnd_hotdeck and rand_hotdeck never choose a donor at an undefined (NaN) distance, and raise when a recipient has no other.
+    - nnd_hotdeck and rand_hotdeck never choose a donor with an infinite matching value, and rand_hotdeck never one with a missing value, whatever the distance. Such a donor no longer spoils Mahalanobis or Gower distances for the others.
+    - The cosine distance from an all-zero record to any other is 1, as in R, instead of undefined.
+    - Very large or small matching variables no longer make donors look tied when their squares overflow or vanish.
+    - Donation classes are compared exactly, so large integers no longer match a neighbouring class when some donors' class is missing.
     - rand_hotdeck supports cosine and Chebyshev distance, and Mahalanobis distance on one variable.
-    - Mahalanobis distance in nnd_hotdeck, rand_hotdeck and bayesian_match no longer adds 1e-6 to each variance, which changed matches when a variable's units were small; it now equals R's.
-    - rank_nnd_hotdeck counts only donors at exactly the smallest distance as tied.
+    - Mahalanobis distance in nnd_hotdeck, rand_hotdeck and bayesian_match no longer adds 1e-6 to each variance, which changed matches when a variable's units were small. It is computed from the data's singular value decomposition, and matches R's wherever R's covariance matrix is well conditioned.
+    - rank_nnd_hotdeck counts only donors at exactly the smallest distance as tied, and adds up weights in double precision.
     - mi_nnd_hotdeck's bootstrap resamples donor weights along with the donors, and an integer random_state no longer repeats the same draws in every imputation.
-    - mi_nnd_hotdeck's noise method raises on nnd_hotdeck arguments it would ignore.
-    - create_fused rejects missing index labels and keeps large integers exact.
+    - mi_nnd_hotdeck's noise method raises on nnd_hotdeck arguments it would ignore, and works at any scale of the matching variables.
+    - create_fused rejects missing index labels and keeps large integers exact, including sparse ones.
     - An empty-string column name works as don_class.
-    - The docs deployment has the permission it needs to push to gh-pages.
     - README and API reference examples that named functions or arguments that don't exist.

@@ -9,10 +9,14 @@
 - With standardization, rescaling a matching variable changes no match.
 - Constrained matching never uses a donor more than ``k`` times, within
   donation classes too, and donation classes are never crossed.
-- Constrained matching reaches the least total distance. Weights only choose
-  among the assignments that reach it.
-- A donor at an undefined distance is never chosen.
-- Mahalanobis matching doesn't depend on the variables' units.
+- Constrained matching reaches the least total distance, to rounding, and
+  weights don't change it.
+- A record with a missing or infinite value is never a donor, and changes
+  nothing for the others, whatever the distance.
+- Donation classes are compared exactly, whatever their type.
+- Mahalanobis distances are right to at least six digits, or raise. They
+  don't depend on the variables' units.
+- Rescaling all the data changes no donor, whatever the distance.
 - ``mtc.ids`` holds index labels, so ``create_fused`` gives the same answer
   whatever the index.
 - ``create_fused`` donates every value unchanged, and unmatched recipients
@@ -22,6 +26,7 @@
 import itertools
 import math
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -30,9 +35,9 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from scipy.spatial.distance import cdist
 
-from statmatch import create_fused, nnd_hotdeck, rand_hotdeck
-from statmatch import mi_matching
+from statmatch import create_fused, mi_matching, nnd_hotdeck, rand_hotdeck
 from statmatch.bayesian_matching import bayesian_match
+from statmatch.nnd_hotdeck import _METRICS
 from statmatch.ot_matching import ot_hotdeck
 from statmatch.rank_hotdeck import rank_nnd_hotdeck
 from statmatch.survey_utils import weighted_distance
@@ -189,7 +194,9 @@ def test_constrained_cap_holds_within_donation_classes(data, k):
     counts_rec = rec["g"].value_counts()
     counts_don = don["g"].value_counts()
     feasible = all(counts_rec[g] <= k * counts_don.get(g, 0) for g in counts_rec.index)
-    kwargs = dict(don_class="g", k=k, constr_alg="hungarian", don_weights=w)
+    kwargs = dict(
+        don_class="g", k=k, constr_alg="hungarian", don_weights=w, standardize=True
+    )
     if not feasible:
         with pytest.raises(ValueError, match="Not enough donor capacity"):
             nnd_hotdeck(rec, don, ["x", "y"], **kwargs)
@@ -343,81 +350,297 @@ def _assignments(n_rec, n_don, k):
             yield list(donors)
 
 
+# Coordinates whose distances are tiny, huge, tied, or tied only to rounding.
+COORDS = st.sampled_from(
+    [0.0, 1.0, -1.0, 2.0, 1e-13, 1e-9, 0.1, 0.2, 0.3, 1 / 3, 1e8, 2e15, 1e16, 1e-150]
+)
+
+
 @SETTINGS
 @given(
-    st.lists(st.integers(-2, 2), min_size=1, max_size=4),
-    st.lists(st.integers(-2, 2), min_size=2, max_size=4),
+    st.lists(COORDS, min_size=1, max_size=4),
+    st.lists(COORDS, min_size=2, max_size=4),
     st.data(),
 )
-def test_constrained_weights_only_choose_among_the_best(x_rec, x_don, data):
-    """By brute force: least distance first, then the highest-weight donors."""
+def test_constrained_total_is_least_whatever_the_weights(x_rec, x_don, data):
+    """By brute force, in exact arithmetic."""
     k = data.draw(st.integers(math.ceil(len(x_rec) / len(x_don)), 3))
-    n = len(x_don)
-    w = np.array(data.draw(st.lists(st.integers(0, 4), min_size=n, max_size=n)))
+    w = data.draw(st.lists(st.integers(0, 4), min_size=len(x_don), max_size=len(x_don)))
     rec, don = pd.DataFrame({"x": x_rec}), pd.DataFrame({"x": x_don})
-    out = nnd_hotdeck(rec, don, ["x"], k=k, constr_alg="hungarian", don_weights=w)
-    dist = np.abs(np.subtract.outer(x_rec, x_don))
-    rows = np.arange(len(x_rec))
-    scores = [(dist[rows, d].sum(), -w[d].sum()) for d in _assignments(*dist.shape, k)]
-    chosen = out["noad.index"]
-    assert (dist[rows, chosen].sum(), -w[chosen].sum()) == min(scores)
-
-
-@pytest.mark.parametrize("gap", [1e-3, 1e-7, 1e-9, 1e-11, 1e-13, 1e-150])
-@pytest.mark.parametrize("scale", [1.0, 1e8])
-def test_constrained_weights_never_buy_a_worse_match(gap, scale):
-    rec = pd.DataFrame({"x": [0.0, scale]})
-    don = pd.DataFrame({"x": [0.0, gap * scale, scale]})
-    kw = dict(k=1, constr_alg="hungarian", don_weights=[1.0, 1e6, 1.0])
+    kw = dict(k=k, constr_alg="hungarian", dist_fun="manhattan")
     out = nnd_hotdeck(rec, don, ["x"], **kw)
-    assert out["noad.index"].tolist() == [0, 2]
+    dist = np.abs(np.subtract.outer(x_rec, x_don))
+    exact = [[Fraction(d) for d in row] for row in dist.tolist()]
+
+    def total(donors):
+        return sum(row[j] for row, j in zip(exact, donors))
+
+    least = min(map(total, _assignments(*dist.shape, k)))
+    assert total(out["noad.index"].tolist()) <= least * (1 + Fraction(1e-14))
+    with pytest.warns(UserWarning, match="don_weights has no effect"):
+        weighted = nnd_hotdeck(rec, don, ["x"], don_weights=w, **kw)
+    np.testing.assert_array_equal(weighted["noad.index"], out["noad.index"])
 
 
-@SETTINGS
-@given(frames(), st.sampled_from(["random", "first"]), st.booleans())
-def test_undefined_distances_are_never_chosen(data, tie_break, constrained):
-    rec, don, _ = data
-    dist = cdist(rec[["x", "y"]], don[["x", "y"]], metric="cosine")
-    kw = dict(dist_fun="cosine", tie_break=tie_break, random_state=0)
-    if constrained:
-        kw.update(k=len(rec), constr_alg="hungarian")
-    if np.isnan(dist).all(axis=1).any():
-        with pytest.raises(ValueError, match="no donor at a defined distance"):
-            nnd_hotdeck(rec, don, ["x", "y"], **kw)
-        return
-    out = nnd_hotdeck(rec, don, ["x", "y"], **kw)
-    np.testing.assert_allclose(out["dist.rd"], np.nanmin(dist, axis=1), atol=1e-15)
+METRICS = [*_METRICS, "gower"]
 
 
-@pytest.mark.parametrize("units", [1e-9, 1e-4, 1.0, 1e6])
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("don_class", [None, "g"])
+@pytest.mark.parametrize("dist_fun", METRICS)
+def test_incomplete_donors_change_nothing(dist_fun, don_class, bad):
+    rng = np.random.default_rng(0)
+    rec, don = (
+        pd.DataFrame(rng.normal(size=(n, 2)), columns=["x", "y"]).assign(
+            g=np.arange(n) % 2
+        )
+        for n in (10, 24)
+    )
+    broken = don.iloc[:12].copy()
+    broken.loc[broken.index % 3 == 0, "x"] = bad
+    broken.loc[broken.index % 3 == 1, "y"] = bad
+    broken.loc[broken.index % 3 == 2, ["x", "y"]] = bad
+    mixed = pd.concat([broken, don.iloc[12:]]).sample(frac=1, random_state=0)
+    complete = mixed[np.isfinite(mixed).all(axis=1)]
+    assert len(complete) == 12
+    for cut_don, k in (("min", None), ("exact", 3), ("k.dist", 1.0)):
+        kw = dict(dist_fun=dist_fun, don_class=don_class, cut_don=cut_don, k=k)
+        a, b = (
+            rand_hotdeck(rec, d, ["x", "y"], random_state=1, **kw)
+            for d in (mixed, complete)
+        )
+        pd.testing.assert_frame_equal(a["mtc.ids"], b["mtc.ids"])
+        pd.testing.assert_frame_equal(a["sum.dist"], b["sum.dist"])
+        np.testing.assert_array_equal(a["noad"], b["noad"])
+    if dist_fun != "gower" and not np.isnan(bad):  # nnd_hotdeck fills in NaN
+        kw = dict(dist_fun=dist_fun, don_class=don_class)
+        a, b = (nnd_hotdeck(rec, d, ["x", "y"], **kw) for d in (mixed, complete))
+        pd.testing.assert_frame_equal(a["mtc.ids"], b["mtc.ids"])
+        np.testing.assert_array_equal(a["dist.rd"], b["dist.rd"])
+
+
+@pytest.mark.parametrize("dist_fun", METRICS)
+def test_recipients_without_a_usable_donor_raise(dist_fun):
+    rec, don = pd.DataFrame({"x": [1.0, np.inf]}), pd.DataFrame({"x": [1.0, 2.0]})
+    with pytest.raises(ValueError, match="1 recipients have no donor at a defined"):
+        rand_hotdeck(rec, don, ["x"], dist_fun=dist_fun)
+    with pytest.raises(ValueError, match="2 recipients have no donor at a defined"):
+        rand_hotdeck(don, rec.iloc[1:], ["x"], dist_fun=dist_fun)
+
+
+@pytest.mark.parametrize("power", [-1000, -550, 550, 1000])
+@pytest.mark.parametrize("standardize", [False, True])
+@pytest.mark.parametrize("dist_fun", METRICS)
+def test_the_scale_of_the_data_does_not_matter(dist_fun, standardize, power):
+    """Squares of data this large or small overflow or vanish. Distances don't."""
+    rng = np.random.default_rng(0)
+    rec, don = (
+        pd.DataFrame(rng.normal(size=(n, 2)), columns=["x", "y"]) for n in (20, 30)
+    )
+    big_rec, big_don = np.ldexp(rec, power), np.ldexp(don, power)
+    if dist_fun == "gower":
+        match, kw = rand_hotdeck, dict(cut_don="min")
+    else:
+        match, kw = nnd_hotdeck, dict(standardize=standardize)
+    a = match(rec, don, ["x", "y"], dist_fun=dist_fun, **kw)
+    b = match(big_rec, big_don, ["x", "y"], dist_fun=dist_fun, **kw)
+    np.testing.assert_array_equal(a["noad.index"], b["noad.index"])
+    np.testing.assert_array_equal(a["noad"], b["noad"])
+    if dist_fun != "gower":
+        with_scale = dist_fun not in ("cosine", "mahalanobis") and not standardize
+        expected = np.ldexp(a["dist.rd"], power if with_scale else 0)
+        np.testing.assert_array_equal(b["dist.rd"], expected)
+
+
 @pytest.mark.parametrize("match", [nnd_hotdeck, rand_hotdeck])
-def test_mahalanobis_ignores_units_and_constant_variables(units, match):
+@pytest.mark.parametrize("dist_fun", ["euclidean", "manhattan"])
+def test_distances_that_overflow_raise(match, dist_fun):
+    """They would all be infinite, and so tied."""
+    rec, don = pd.DataFrame({"x": [-1.7e308]}), pd.DataFrame({"x": [1.7e308, 1.6e308]})
+    with pytest.raises(ValueError, match="too large to represent"):
+        match(rec, don, ["x"], dist_fun=dist_fun)
+
+
+def test_cosine_distance_to_an_all_zero_record_follows_r():
+    """R gives 1 from any other record, and 0 between two all-zero records."""
+    don = pd.DataFrame({"x": [0.0, -3.0, 5.0]})
+    for x, noad, dist in ((0.0, [0], 0.0), (2.0, [2], 0.0), (-2.0, [1], 0.0)):
+        out = nnd_hotdeck(pd.DataFrame({"x": [x]}), don, ["x"], dist_fun="cosine")
+        assert out["noad.index"].tolist() == noad
+        np.testing.assert_allclose(out["dist.rd"], dist, atol=1e-15)
+    out = nnd_hotdeck(
+        pd.DataFrame({"x": [2.0]}), don.iloc[:2], ["x"], dist_fun="cosine"
+    )
+    assert out["noad.index"].tolist() == [0] and out["dist.rd"].tolist() == [1.0]
+
+
+BIG = 2**60  # BIG and BIG + 1 are the same float
+CLASSES = {
+    "int64": ([BIG], [BIG + 1, BIG], "int64", "int64"),
+    "Int64 with a missing donor class": ([BIG], [BIG + 1, BIG, None], "int64", "Int64"),
+    "Int64 to int64": ([BIG], [BIG + 1, BIG], "Int64", "int64"),
+    "int64 to float": ([BIG + 1], [BIG, BIG + 1], "int64", "object"),
+    "UInt64": ([2**64 - 2], [2**64 - 1, 2**64 - 2, None], "UInt64", "UInt64"),
+    "sparse": ([BIG], [BIG + 1, BIG], "Sparse[int64]", "Sparse[int64]"),
+    "category": ([BIG], [BIG + 1, BIG, None], "category", "category"),
+    "category to string": (["b"], ["a", "b"], "category", "object"),
+    "string": (["b"], ["a", "b", None], "string", "str"),
+    "time": (
+        [pd.Timestamp("2020-01-02")],
+        [pd.Timestamp("2020-01-01"), pd.Timestamp("2020-01-02"), pd.NaT],
+        "datetime64[ns]",
+        "datetime64[ns]",
+    ),
+    "boolean": ([True], [False, True, None], "boolean", "boolean"),
+}
+
+
+def _every_hotdeck(rec, don, match_vars=("x",), don_class="g"):
+    """Donor positions from each function that takes donation classes."""
+    match_vars = list(match_vars)
+    kw = dict(don_class=don_class)
+    yield nnd_hotdeck(rec, don, match_vars, **kw)
+    yield nnd_hotdeck(rec, don, match_vars, constr_alg="hungarian", **kw)
+    yield rand_hotdeck(rec, don, match_vars, **kw)
+    yield rand_hotdeck(rec, don, **kw)
+    yield rank_nnd_hotdeck(rec, don, "x", **kw)
+    for method in ("bootstrap", "noise"):
+        yield from mi_matching.mi_nnd_hotdeck(
+            rec, don, match_vars, m=2, method=method, **kw
+        )
+
+
+@pytest.mark.parametrize("name", CLASSES)
+def test_donation_classes_are_compared_exactly(name):
+    rec_g, don_g, rec_type, don_type = CLASSES[name]
+    rec = pd.DataFrame({"x": [0.0], "g": pd.Series(rec_g, dtype=rec_type)})
+    # The donor of the right class, at position 1, is never the closest.
+    don = pd.DataFrame({"x": [0.0, 9.0, 0.0][: len(don_g)]})
+    don["g"] = pd.Series(don_g, dtype=don_type)
+    for out in _every_hotdeck(rec, don):
+        assert out["noad.index"].tolist() == [1]
+
+
+@pytest.mark.parametrize("missing", [None, np.nan, pd.NA, pd.NaT])
+def test_recipients_need_a_donation_class(missing):
+    rec = pd.DataFrame({"x": [0.0, 1.0], "g": pd.Series(["a", missing], dtype=object)})
+    don = pd.DataFrame({"x": [0.0, 1.0], "g": pd.Series(["a", missing], dtype=object)})
+    for i in range(6):
+        with pytest.raises(ValueError, match="1 recipients have a missing 'g'"):
+            next(itertools.islice(_every_hotdeck(rec, don), i, None))
+
+
+def _exact_mahalanobis(rec, don):
+    """Mahalanobis distances from exact rational arithmetic."""
+    data = [[Fraction(v) for v in row] for row in np.vstack([rec, don]).tolist()]
+    n, p = len(data), len(data[0])
+    means = [sum(column) / n for column in zip(*data)]
+    data = [[v - m for v, m in zip(row, means)] for row in data]
+    cov = [
+        [sum(row[i] * row[j] for row in data) / (n - 1) for j in range(p)]
+        for i in range(p)
+    ]
+
+    def quadratic(diff):
+        """diff' cov^-1 diff, by elimination (cov is positive definite)."""
+        rows, total = [c + [d] for c, d in zip(cov, diff)], Fraction(0)
+        for i in range(p):
+            total += rows[i][p] ** 2 / rows[i][i]
+            for j in range(i + 1, p):
+                f = rows[j][i] / rows[i][i]
+                rows[j] = [b - f * a for a, b in zip(rows[i], rows[j])]
+        return total
+
+    rec, don = data[: len(rec)], data[len(rec) :]
+    return [
+        [math.sqrt(quadratic([a - b for a, b in zip(r, d)])) for d in don] for r in rec
+    ]
+
+
+@pytest.mark.parametrize("match", [nnd_hotdeck, rand_hotdeck])
+@pytest.mark.parametrize("gap", [1.0, 1e-3, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-12, 0.0])
+def test_mahalanobis_is_accurate_or_raises(gap, match):
+    """As ``y`` nears a copy of ``x``, up to where they are collinear."""
+    names = ["x", "y", "z"]
+    kw = dict(dist_fun="mahalanobis")
+    if match is rand_hotdeck:
+        kw["cut_don"] = "min"
+    raised = 0
+    for seed in range(5):
+        x = np.random.default_rng(seed).normal(size=(9, 3)) * [1, 1, 1e-6]
+        x[:, 1] = x[:, 0] + gap * x[:, 1]
+        rec, don = x[:4], x[4:]
+        frames = [pd.DataFrame(a, columns=names) for a in (rec, don)]
+        try:
+            out = match(*frames, names, **kw)
+        except ValueError as error:
+            assert "collinear" in str(error)
+            raised += 1
+            continue
+        exact = np.array(_exact_mahalanobis(rec, don))
+        np.testing.assert_array_equal(out["noad.index"], exact.argmin(axis=1))
+        found = out["dist.rd"] if "dist.rd" in out else out["sum.dist"]["dist.rd"]
+        np.testing.assert_allclose(found, exact.min(axis=1), rtol=1e-6)
+    assert raised == (0 if gap >= 1e-6 else raised if gap >= 1e-8 else 5)
+
+
+def test_mahalanobis_near_collinear_example():
+    """The second review's case: the first donor is the farthest, not a match."""
+    rec = pd.DataFrame({"x": [0.0], "y": [0.0]})
+    don = pd.DataFrame({"x": [2e-7, 1.0, -1.0], "y": [-2e-7, 1.0, -1.0]})
+    out = nnd_hotdeck(rec, don, ["x", "y"], dist_fun="mahalanobis")
+    assert out["noad.index"][0] in (1, 2) and out["noad"].tolist() == [2]
+    np.testing.assert_allclose(out["dist.rd"], math.sqrt(1.5))
+
+
+def test_mahalanobis_keeps_exact_ties_and_exact_matches():
+    rng = np.random.default_rng(0)
+    data = pd.DataFrame(rng.normal(size=(50, 3)), columns=list("xyz"))
+    out = nnd_hotdeck(data, data, list("xyz"), dist_fun="mahalanobis")
+    np.testing.assert_array_equal(out["noad.index"], np.arange(50))
+    assert (out["dist.rd"] == 0).all() and (out["noad"] == 1).all()
+    # Donors on opposite sides of the recipient are equally far.
+    step = pd.DataFrame(rng.normal(size=(1, 3)) / 3, columns=list("xyz"))
+    pair = pd.concat([step, -step, 5 * data])
+    rec = pd.DataFrame(np.zeros((1, 3)), columns=list("xyz"))
+    out = nnd_hotdeck(rec, pair, list("xyz"), dist_fun="mahalanobis")
+    assert out["noad"].tolist() == [2] and out["noad.index"][0] in (0, 1)
+
+
+@pytest.mark.parametrize("constant", [0.0, 0.1, 1e22, -1e-300])
+@pytest.mark.parametrize("units", [1e-200, 1e-9, 1e-4, 1.0, 1e6, 1e200])
+@pytest.mark.parametrize("match", [nnd_hotdeck, rand_hotdeck])
+def test_mahalanobis_ignores_units_and_constant_variables(units, match, constant):
     rng = np.random.default_rng(0)
     rec, don = (
         pd.DataFrame(rng.normal(size=(40, 2)), columns=["x", "y"]) for _ in "ab"
     )
     kw = dict(dist_fun="mahalanobis", random_state=0)
     base = match(rec, don, ["x", "y"], **kw)
-    scaled = [f.assign(y=f["y"] * units, same=0.1) for f in (rec, don)]
+    scaled = [f.assign(y=f["y"] * units, same=constant) for f in (rec, don)]
     out = match(*scaled, ["x", "y", "same"], **kw)
     np.testing.assert_array_equal(out["noad.index"], base["noad.index"])
 
 
-def test_mahalanobis_gives_collinear_records_a_distance():
-    """Rounding can take a zero squared distance just below zero."""
-    rng = np.random.default_rng(0)
-    x = rng.normal(size=200)
-    data = pd.DataFrame({"x": x, "y": 3 * x, "z": x / 7})
-    out = nnd_hotdeck(data, data, ["x", "y", "z"], dist_fun="mahalanobis")
-    np.testing.assert_array_equal(out["noad.index"], np.arange(200))
-    np.testing.assert_allclose(out["dist.rd"], 0, atol=1e-7)
-
-
 def test_constrained_matching_stops_when_defined_distances_run_out():
     rec = pd.DataFrame({"x": [1.0, 2.0]})
-    don = pd.DataFrame({"x": [0.0, 1.0]})  # cosine is undefined for donor 0
+    don = pd.DataFrame({"x": [np.inf, 1.0]})
     with pytest.raises(ValueError, match="No assignment"):
-        nnd_hotdeck(rec, don, ["x"], dist_fun="cosine", constr_alg="hungarian")
+        nnd_hotdeck(rec, don, ["x"], constr_alg="hungarian")
+
+
+@pytest.mark.parametrize(
+    "cut_don, k",
+    [
+        *[("exact", k) for k in (-1, 0, 1.5, np.nan, np.inf)],
+        *[("span", k) for k in (-0.5, 0, np.nan, np.inf)],
+        *[("k.dist", k) for k in (-1, np.nan)],
+    ],
+)
+def test_rand_hotdeck_checks_the_cut(cut_don, k):
+    rec, don = pd.DataFrame({"x": [0.0]}), pd.DataFrame({"x": [0.0, np.nan, 1.0]})
+    with pytest.raises(ValueError, match="out of range"):
+        rand_hotdeck(rec, don, ["x"], cut_don=cut_don, k=k)
 
 
 @pytest.mark.parametrize("cut", [("rot", None), ("min", None), ("exact", 3)])
@@ -461,19 +684,27 @@ def test_options_are_checked_not_replaced():
             match()
 
 
-def test_zero_weights_leave_constrained_matching_unweighted():
-    rec, don = pd.DataFrame({"x": [0.0]}), pd.DataFrame({"x": [3.0, 1.0]})
-    out = nnd_hotdeck(rec, don, ["x"], don_weights=[0, 0], constr_alg="hungarian")
-    assert out["noad.index"].tolist() == [1]
-
-
-def test_rank_hotdeck_counts_only_exact_ties():
-    rec = pd.DataFrame({"x": [0.0]})
-    don = pd.DataFrame({"x": [0.0, 1.0], "w": [1e9, 1.0]})
-    out = rank_nnd_hotdeck(rec, don, "x", weight_don="w")
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i4", "u4", "Int64", "Float32"])
+def test_rank_hotdeck_counts_only_exact_ties(dtype):
+    """The weights' type doesn't matter: float32 can't hold 1e9 + 1."""
+    rec = pd.DataFrame({"x": [0.0], "w": pd.Series([1], dtype=dtype)})
+    don = pd.DataFrame({"x": [0.0, 1.0], "w": pd.Series([10**9, 1], dtype=dtype)})
+    out = rank_nnd_hotdeck(rec, don, "x", weight_rec="w", weight_don="w")
     assert out["noad.index"].tolist() == [1]
     assert out["dist.rd"].tolist() == [0.0]
     assert out["noad"].tolist() == [1]
+
+
+def test_rank_hotdeck_checks_its_columns():
+    rec = pd.DataFrame({"x": [0.0]})
+    don = pd.DataFrame({"x": [0.0, np.nan], "w": [1.0, np.nan], "zero": 0.0})
+    with pytest.raises(ValueError, match="must not have missing values"):
+        rank_nnd_hotdeck(rec, don, "x")
+    don["x"] = 1.0
+    with pytest.raises(ValueError, match="w must be finite"):
+        rank_nnd_hotdeck(rec, don, "x", weight_don="w")
+    with pytest.raises(ValueError, match="must not all be zero"):
+        rank_nnd_hotdeck(rec, don, "x", weight_don="zero")
 
 
 @pytest.mark.parametrize("name", ["don_weights", "w_don"])
@@ -515,8 +746,26 @@ def test_mi_noise_stops_on_what_it_cannot_use():
     rec, don = pd.DataFrame({"x": [1.0]}), pd.DataFrame({"x": [0.0, 1.0]})
     with pytest.raises(ValueError, match="doesn't use"):
         mi_matching.mi_nnd_hotdeck(rec, don, ["x"], method="noise", don_weights=[1, 2])
-    with pytest.raises(ValueError, match="undefined"):
-        mi_matching.mi_nnd_hotdeck(rec, don, ["x"], method="noise", dist_fun="cosine")
+    don["x"] = [np.inf, 1.0]
+    with pytest.raises(ValueError, match="infinite"):
+        mi_matching.mi_nnd_hotdeck(rec, don, ["x"], method="noise")
+
+
+@pytest.mark.parametrize("scale", [1e-300, 1e-160, 1.0, 1e160, 1e300])
+@pytest.mark.parametrize("dist_fun", ["manhattan", "minimax", "mahalanobis"])
+def test_mi_noise_works_at_any_scale(scale, dist_fun):
+    rec = pd.DataFrame({"x": [0.0, 1.0, 1.0], "g": [0, 0, 1]})
+    don = pd.DataFrame({"x": [1.0, 0.0, 4.0, 1.0], "g": [0, 0, 1, 1]})
+    for frame in (rec, don):
+        frame["x"] *= scale
+    kw = dict(dist_fun=dist_fun, method="noise", m=1, seed=0)
+    for don_class in (None, "g"):
+        for noise_scale in (0, 1e-9):
+            (out,) = mi_matching.mi_nnd_hotdeck(
+                rec, don, ["x"], don_class=don_class, noise_scale=noise_scale, **kw
+            )
+            np.testing.assert_array_equal(out["dist.rd"], 0)
+            assert out["noad.index"].tolist()[0] == 1
 
 
 INT64 = st.integers(-(2**63), 2**63 - 1)
@@ -551,10 +800,61 @@ def test_create_fused_donates_values_unchanged(z, matched, data):
     cols = ["z", "flag", "cat", "day"]
     fused = create_fused(rec, don, ids, z_vars=cols, dup_x=True, match_vars=["z"])
     for col, source in [*zip(cols, cols), ("z.don", "z")]:
-        for got, pick in zip(fused[col], picks):
-            assert pd.isna(got) if pick is None else got == don[source].iloc[pick]
+        # As Python objects: NumPy rounds a large integer to compare it to a float.
+        expected = don[source].astype(object).tolist()
+        for got, pick in zip(fused[col].astype(object).tolist(), picks):
+            assert pd.isna(got) if pick is None else got == expected[pick]
         if all(matched):
             assert fused[col].dtype == don[source].dtype
+
+
+@pytest.mark.parametrize("all_matched", [True, False])
+@pytest.mark.parametrize(
+    "values",
+    [
+        pd.Series([2**64 - 1, 1], dtype="uint64"),
+        pd.Series([2**60 + 1, 1], dtype="Sparse[int64]"),
+        pd.Series([2**60 + 1, None], dtype="Int64"),
+        pd.Series([True, False], dtype="Sparse[bool]"),
+        pd.Series([0.0, 1.5], dtype=pd.SparseDtype(float, 0.0)),
+        pd.Series([2**60 + 1, 2**60], dtype="category"),
+        pd.Series(pd.arrays.IntervalArray.from_breaks([2**60, 2**60 + 1, 2**60 + 2])),
+        pd.Series(pd.period_range("2020", periods=2, freq="Y")),
+        pd.Series([1, 2], dtype="float16"),
+        pd.Series([1j, 2]),
+        pd.Series(["a", None], dtype="str"),
+        pd.Series([2**100, "b"], dtype=object),
+    ],
+    ids=lambda v: str(v.dtype),
+)
+def test_create_fused_keeps_values_of_every_type(values, all_matched):
+    don, rec = pd.DataFrame({"z": values}), pd.DataFrame({"x": [0, 1, 2]})
+    picks = [1, 0, 0] if all_matched else [1, 0, None]
+    ids = pd.DataFrame({"rec.id": rec.index, "don.id": pd.Series(picks, dtype=object)})
+    fused = create_fused(rec, don, ids, ["z"], dup_x=True, match_vars=["z"])
+    original = values.astype(object).tolist()
+    for col in ("z", "z.don"):
+        got = fused[col].astype(object).tolist()
+        for value, pick in zip(got, picks):
+            wanted = None if pick is None else original[pick]
+            assert pd.isna(value) if pd.isna(wanted) else value == wanted
+        if all_matched:
+            assert fused[col].dtype == values.dtype
+
+
+def test_create_fused_rejects_names_that_would_overwrite_each_other():
+    don = pd.DataFrame({"x": [0.0], "x.don": [42], "z": [1]})
+    rec = pd.DataFrame({"x": [0.0]})
+    ids = pd.DataFrame({"rec.id": [0], "don.id": [0]})
+    dup = dict(dup_x=True, match_vars=["x"])
+    with pytest.raises(ValueError, match=r"overwrite \['x.don'\]"):
+        create_fused(rec, don, ids, ["x.don"], **dup)
+    with pytest.raises(ValueError, match=r"overwrite \['z'\]"):
+        create_fused(rec, don, ids, ["z", "z"])
+    once = create_fused(rec, don, ids, ["z"], **dup)
+    assert once.iloc[0].tolist() == [0.0, 1, 0.0]
+    with pytest.raises(ValueError, match=r"overwrite \['x.don'\]"):
+        create_fused(once, don, ids, ["z"], **dup)
 
 
 @pytest.mark.parametrize("label", [None, np.nan, pd.NaT, pd.NA])
