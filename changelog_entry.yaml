@@ -1,4 +1,0 @@
-- bump: patch
-  changes:
-    fixed:
-    - match_diagnostics leaves out recipients with no donor and reports how many there were, instead of counting the last donor as their match.

@@ -145,3 +145,9 @@
     - README and API reference examples that named functions or arguments that don't
       exist.
   date: 2026-12-22 14:50:01
+- bump: patch
+  changes:
+    fixed:
+    - match_diagnostics leaves out recipients with no donor and reports how many there
+      were, instead of counting the last donor as their match.
+  date: 2026-12-24 00:41:57
