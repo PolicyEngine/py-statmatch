@@ -11,6 +11,7 @@ import tempfile
 import os
 
 from statmatch.nnd_hotdeck import nnd_hotdeck
+from statmatch.propensity_matching import propensity_hotdeck
 from statmatch.diagnostics import (
     match_diagnostics,
     MatchDiagnostics,
@@ -370,3 +371,196 @@ class TestMatchDiagnosticsFunction:
             z_vars=["z"],
         )
         assert isinstance(diag, MatchDiagnostics)
+
+
+# summary() on version 0.2.0 for the match in test_all_matched_is_unchanged
+SUMMARY_ALL_MATCHED = """\
+============================================================
+STATISTICAL MATCHING DIAGNOSTICS SUMMARY
+============================================================
+
+MATCHING INFO
+----------------------------------------
+Number of recipients: 4
+Number of donors: 5
+Matching variables: x
+Donated variables: z
+
+DISTANCE SUMMARY
+----------------------------------------
+Mean distance:   0.625000
+Median distance: 0.500000
+Std distance:    0.216506
+Max distance:    1.000000
+
+DONOR USAGE
+----------------------------------------
+Unique donors used: 3
+Total donors:       5
+Utilization rate:   60.0%
+Max uses per donor: 2
+Mean uses per donor: 1.33
+
+BALANCE DIAGNOSTICS
+----------------------------------------
+Variable              SMD Before  SMD After  Status
+x                     -0.3522     +0.1560     CAUTION
+
+Note: |SMD| < 0.1 is considered good balance
+
+============================================================"""
+
+
+class TestUnmatchedRecipients:
+    """Recipients that found no donor (position -1) are left out."""
+
+    @pytest.fixture
+    def data(self):
+        """Recipients of which the last three are far from every donor."""
+        rng = np.random.default_rng(0)
+        x = np.r_[rng.normal(0, 1, 50), 8, 9, 10]
+        data_rec = pd.DataFrame({"x": x, "x2": rng.normal(0, 1, 53)})
+        data_don = pd.DataFrame(
+            {
+                "x": rng.normal(0, 1, 100),
+                "x2": rng.normal(0, 1, 100),
+                "z": rng.normal(50, 10, 100),
+            }
+        )
+        return data_rec, data_don
+
+    @pytest.mark.parametrize("match_vars", [["x"], ["x", "x2"]])
+    def test_some_unmatched(self, data, match_vars, tmp_path):
+        """Same diagnostics as if the unmatched recipients weren't in the data."""
+        data_rec, data_don = data
+        result = propensity_hotdeck(data_rec, data_don, match_vars, caliper=0.01)
+        matched = result["noad.index"] >= 0
+        n_unmatched = int((~matched).sum())
+        assert 0 < n_unmatched < len(data_rec)
+
+        diag = match_diagnostics(result, data_rec, data_don, match_vars, ["z"])
+        only_matched = match_diagnostics(
+            {
+                "noad.index": result["noad.index"][matched],
+                "dist.rd": result["dist.rd"][matched],
+            },
+            data_rec[matched],
+            data_don,
+            match_vars,
+            ["z"],
+        )
+
+        pd.testing.assert_frame_equal(
+            diag.balance_table(), only_matched.balance_table()
+        )
+        pd.testing.assert_series_equal(diag.donor_usage(), only_matched.donor_usage())
+        assert diag.donor_usage().sum() == matched.sum()
+        assert diag.n_unmatched == n_unmatched
+        assert only_matched.n_unmatched == 0
+
+        metrics, expected = diag.to_dict(), only_matched.to_dict()
+        assert metrics.pop("n_unmatched") == n_unmatched
+        assert metrics.pop("n_recipients") == len(data_rec)
+        assert expected.pop("n_recipients") == matched.sum()
+        assert metrics == expected
+        assert np.isfinite(list(metrics["distances"].values())).all()
+
+        assert f"Recipients with no donor: {n_unmatched}\n" in diag.summary()
+        diag.to_html(str(tmp_path / "report.html"))
+        html = (tmp_path / "report.html").read_text()
+        assert f'{n_unmatched}</div>\n<div class="metric-label">Recipients with' in html
+
+        for plot in ("overlap_plot", "distance_distribution"):
+            figures = [getattr(d, plot)() for d in (diag, only_matched)]
+            heights = [[p.get_height() for p in f.axes[0].patches] for f in figures]
+            assert heights[0] == heights[1]
+            plt.close("all")
+
+    @pytest.mark.filterwarnings("error")
+    @pytest.mark.parametrize("match_vars", [["x"], ["x", "x2"]])
+    def test_all_unmatched(self, data, match_vars, tmp_path):
+        """No donors used, and every statistic of the matches is NaN."""
+        data_rec, data_don = data
+        result = propensity_hotdeck(data_rec, data_don, match_vars, caliper=-1)
+        assert (result["noad.index"] == -1).all()
+
+        diag = match_diagnostics(result, data_rec, data_don, match_vars, ["z"])
+        assert diag.donor_usage().empty
+        assert diag.n_unmatched == len(data_rec)
+
+        balance = diag.balance_table()
+        assert balance["mean_don_after"].isna().all()
+        assert balance["smd_after"].isna().all()
+
+        metrics = diag.to_dict()
+        assert metrics["n_unmatched"] == metrics["n_recipients"] == len(data_rec)
+        assert np.isnan(list(metrics["distances"].values())).all()
+        assert metrics["donor_usage"] == {
+            "unique_donors": 0,
+            "max_uses": 0,
+            "mean_uses": 0.0,
+            "utilization_rate": 0.0,
+        }
+        cia = metrics["cia_diagnostics"]
+        assert np.isnan(list(cia["z_var_stats"]["z"].values())).all()
+        assert np.isnan(cia["correlation_with_distance"]["z"]["correlation"])
+        assert cia["match_quality_summary"]["unique_donors_used"] == 0
+
+        assert f"Recipients with no donor: {len(data_rec)}\n" in diag.summary()
+        diag.to_html(str(tmp_path / "report.html"))
+        for fig in (
+            diag.overlap_plot(),
+            diag.overlap_plot("x"),
+            diag.distance_distribution(),
+        ):
+            assert isinstance(fig, plt.Figure)
+            plt.close(fig)
+
+    def test_one_matched(self, data):
+        """A correlation needs two matches; with one it is NaN, not an error."""
+        data_rec, data_don = data
+        positions = np.full(len(data_rec), -1)
+        distances = np.full(len(data_rec), np.nan)
+        positions[4], distances[4] = 7, 0.5
+        result = {"noad.index": positions, "dist.rd": distances}
+        diag = match_diagnostics(result, data_rec, data_don, ["x"], ["z"])
+        cia = diag.cia_diagnostics()
+        assert np.isnan(cia["correlation_with_distance"]["z"]["correlation"])
+        assert cia["z_var_stats"]["z"]["mean"] == data_don["z"].iloc[7]
+        assert cia["match_quality_summary"]["max_distance"] == 0.5
+
+    def test_all_matched_is_unchanged(self, tmp_path):
+        """With a donor for everyone, the output is what 0.2.0 gave."""
+        data_rec = pd.DataFrame({"x": [1.0, 2.0, 4.0, 7.0]})
+        data_don = pd.DataFrame(
+            {"x": [1.5, 2.5, 6.0, 9.0, 3.5], "z": [10.0, 20.0, 40.0, 80.0, 30.0]}
+        )
+        result = {
+            "noad.index": np.array([0, 0, 4, 2]),
+            "dist.rd": np.array([0.5, 0.5, 0.5, 1.0]),
+        }
+        diag = match_diagnostics(result, data_rec, data_don, ["x"], ["z"])
+        assert diag.summary() == SUMMARY_ALL_MATCHED
+
+        metrics = diag.to_dict()
+        assert list(metrics) == [
+            "n_recipients",
+            "n_donors",
+            "match_vars",
+            "z_vars",
+            "balance",
+            "smd_before",
+            "smd_after",
+            "distances",
+            "donor_usage",
+            "cia_diagnostics",
+        ]
+        assert metrics["distances"] == pytest.approx(
+            {"mean": 0.625, "median": 0.5, "std": 0.046875**0.5, "min": 0.5, "max": 1}
+        )
+        assert metrics["cia_diagnostics"]["z_var_stats"]["z"] == pytest.approx(
+            {"mean": 22.5, "std": 168.75**0.5, "min": 10, "max": 40}
+        )
+        assert diag.donor_usage().to_dict() == {0: 2, 2: 1, 4: 1}
+        diag.to_html(str(tmp_path / "report.html"))
+        assert "no donor" not in (tmp_path / "report.html").read_text()
