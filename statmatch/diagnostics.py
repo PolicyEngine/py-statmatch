@@ -205,6 +205,11 @@ def love_plot(
     return fig
 
 
+def _or_nan(stat, *samples):
+    """``stat`` of the samples, or NaN if one of them is empty."""
+    return stat(*samples) if all(map(len, samples)) else np.nan
+
+
 class MatchDiagnostics:
     """
     Comprehensive match quality diagnostics for statistical matching.
@@ -214,11 +219,17 @@ class MatchDiagnostics:
     distance distribution analysis, and tests for the conditional
     independence assumption.
 
+    Recipients with no donor (position -1, as when ``propensity_hotdeck``
+    finds none within its caliper) are left out of every diagnostic.
+    ``n_unmatched`` counts them, and the summary, dictionary and HTML report
+    give that count when it isn't zero. If no recipient has a donor, the
+    statistics of the matches are NaN.
+
     Parameters
     ----------
     result : Dict
         Matching result from nnd_hotdeck containing:
-        - 'noad.index': Array of donor indices
+        - 'noad.index': Array of donor indices (-1 if none)
         - 'dist.rd': Array of distances
         - 'mtc.ids': DataFrame with matched IDs
     data_rec : pd.DataFrame
@@ -248,6 +259,16 @@ class MatchDiagnostics:
         # Extract matched donor data
         self.donor_indices = result["noad.index"]
         self.distances = result["dist.rd"]
+        self.matched_recipients = data_rec
+
+        # Leave out recipients with no donor
+        matched = np.asarray(self.donor_indices) >= 0
+        self.n_unmatched = int(np.sum(~matched))
+        if self.n_unmatched:
+            self.donor_indices = np.asarray(self.donor_indices)[matched]
+            self.distances = np.asarray(self.distances)[matched]
+            self.matched_recipients = data_rec[matched]
+
         self.matched_donors = data_don.iloc[self.donor_indices]
 
     def balance_table(self) -> pd.DataFrame:
@@ -267,21 +288,21 @@ class MatchDiagnostics:
         """
         rows = []
         for var in self.match_vars:
-            rec_vals = self.data_rec[var].values
+            rec_vals = self.matched_recipients[var].values
             don_vals = self.data_don[var].values
             matched_vals = self.matched_donors[var].values
 
-            smd_before = standardized_mean_diff(rec_vals, don_vals)
-            smd_after = standardized_mean_diff(rec_vals, matched_vals)
-            vr_before = variance_ratio(rec_vals, don_vals)
-            vr_after = variance_ratio(rec_vals, matched_vals)
+            smd_before = _or_nan(standardized_mean_diff, rec_vals, don_vals)
+            smd_after = _or_nan(standardized_mean_diff, rec_vals, matched_vals)
+            vr_before = _or_nan(variance_ratio, rec_vals, don_vals)
+            vr_after = _or_nan(variance_ratio, rec_vals, matched_vals)
 
             rows.append(
                 {
                     "variable": var,
-                    "mean_rec": np.mean(rec_vals),
+                    "mean_rec": _or_nan(np.mean, rec_vals),
                     "mean_don_before": np.mean(don_vals),
-                    "mean_don_after": np.mean(matched_vals),
+                    "mean_don_after": _or_nan(np.mean, matched_vals),
                     "smd_before": smd_before,
                     "smd_after": smd_after,
                     "var_ratio_before": vr_before,
@@ -316,10 +337,14 @@ class MatchDiagnostics:
         """
         fig, ax = plt.subplots(figsize=(10, 6))
 
+        if len(self.matched_donors) == 0:
+            ax.set_title("No recipient has a donor")
+            return fig
+
         if var is None:
             # Plot distance distribution overlap using all match vars
             # Create a combined distance measure
-            rec_vals = self.data_rec[self.match_vars].values
+            rec_vals = self.matched_recipients[self.match_vars].values
             don_vals = self.matched_donors[self.match_vars].values
 
             # Use first principal component if multiple vars
@@ -349,7 +374,7 @@ class MatchDiagnostics:
                 ax.set_xlabel("First Principal Component")
             else:
                 var = self.match_vars[0]
-                rec_vals = self.data_rec[var].values
+                rec_vals = self.matched_recipients[var].values
                 don_vals = self.matched_donors[var].values
                 ax.hist(
                     rec_vals,
@@ -367,7 +392,7 @@ class MatchDiagnostics:
                 )
                 ax.set_xlabel(var)
         else:
-            rec_vals = self.data_rec[var].values
+            rec_vals = self.matched_recipients[var].values
             don_vals = self.matched_donors[var].values
             ax.hist(
                 rec_vals,
@@ -402,6 +427,10 @@ class MatchDiagnostics:
             Matplotlib figure object.
         """
         fig, ax = plt.subplots(figsize=(10, 6))
+
+        if len(self.distances) == 0:
+            ax.set_title("No recipient has a donor")
+            return fig
 
         ax.hist(self.distances, bins=30, edgecolor="black", alpha=0.7)
         ax.axvline(
@@ -475,15 +504,17 @@ class MatchDiagnostics:
 
             # Basic statistics of donated variable
             diagnostics["z_var_stats"][z_var] = {
-                "mean": float(np.mean(z_vals)),
-                "std": float(np.std(z_vals)),
-                "min": float(np.min(z_vals)),
-                "max": float(np.max(z_vals)),
+                "mean": float(_or_nan(np.mean, z_vals)),
+                "std": float(_or_nan(np.std, z_vals)),
+                "min": float(_or_nan(np.min, z_vals)),
+                "max": float(_or_nan(np.max, z_vals)),
             }
 
             # Correlation between z and match distance
             # Higher correlation might indicate CIA violation
-            corr, pval = stats.pearsonr(z_vals, self.distances)
+            corr, pval = np.nan, np.nan
+            if len(z_vals) > 1:
+                corr, pval = stats.pearsonr(z_vals, self.distances)
             diagnostics["correlation_with_distance"][z_var] = {
                 "correlation": float(corr),
                 "p_value": float(pval),
@@ -491,9 +522,9 @@ class MatchDiagnostics:
 
         # Overall match quality summary
         diagnostics["match_quality_summary"] = {
-            "mean_distance": float(np.mean(self.distances)),
-            "median_distance": float(np.median(self.distances)),
-            "max_distance": float(np.max(self.distances)),
+            "mean_distance": float(_or_nan(np.mean, self.distances)),
+            "median_distance": float(_or_nan(np.median, self.distances)),
+            "max_distance": float(_or_nan(np.max, self.distances)),
             "unique_donors_used": int(len(np.unique(self.donor_indices))),
             "total_donors": int(len(self.data_don)),
             "donor_utilization": float(
@@ -522,6 +553,8 @@ class MatchDiagnostics:
         lines.append("MATCHING INFO")
         lines.append("-" * 40)
         lines.append(f"Number of recipients: {len(self.data_rec)}")
+        if self.n_unmatched:
+            lines.append(f"Recipients with no donor: {self.n_unmatched}")
         lines.append(f"Number of donors: {len(self.data_don)}")
         lines.append(f"Matching variables: {', '.join(self.match_vars)}")
         if self.z_vars:
@@ -531,10 +564,10 @@ class MatchDiagnostics:
         # Distance summary
         lines.append("DISTANCE SUMMARY")
         lines.append("-" * 40)
-        lines.append(f"Mean distance:   {np.mean(self.distances):.6f}")
-        lines.append(f"Median distance: {np.median(self.distances):.6f}")
-        lines.append(f"Std distance:    {np.std(self.distances):.6f}")
-        lines.append(f"Max distance:    {np.max(self.distances):.6f}")
+        lines.append(f"Mean distance:   {_or_nan(np.mean, self.distances):.6f}")
+        lines.append(f"Median distance: {_or_nan(np.median, self.distances):.6f}")
+        lines.append(f"Std distance:    {_or_nan(np.std, self.distances):.6f}")
+        lines.append(f"Max distance:    {_or_nan(np.max, self.distances):.6f}")
         lines.append("")
 
         # Donor usage
@@ -595,6 +628,7 @@ class MatchDiagnostics:
 
         return {
             "n_recipients": len(self.data_rec),
+            **({"n_unmatched": self.n_unmatched} if self.n_unmatched else {}),
             "n_donors": len(self.data_don),
             "match_vars": self.match_vars,
             "z_vars": self.z_vars,
@@ -602,11 +636,11 @@ class MatchDiagnostics:
             "smd_before": smd_before,
             "smd_after": smd_after,
             "distances": {
-                "mean": float(np.mean(self.distances)),
-                "median": float(np.median(self.distances)),
-                "std": float(np.std(self.distances)),
-                "min": float(np.min(self.distances)),
-                "max": float(np.max(self.distances)),
+                "mean": float(_or_nan(np.mean, self.distances)),
+                "median": float(_or_nan(np.median, self.distances)),
+                "std": float(_or_nan(np.std, self.distances)),
+                "min": float(_or_nan(np.min, self.distances)),
+                "max": float(_or_nan(np.max, self.distances)),
             },
             "donor_usage": {
                 "unique_donors": int(len(usage)),
@@ -688,6 +722,13 @@ class MatchDiagnostics:
         html_parts.append(f'<div class="metric-value">{metrics["n_recipients"]}</div>')
         html_parts.append('<div class="metric-label">Recipients</div>')
         html_parts.append("</div>")
+        if self.n_unmatched:
+            html_parts.append('<div class="metric-box">')
+            html_parts.append(f'<div class="metric-value">{self.n_unmatched}</div>')
+            html_parts.append(
+                '<div class="metric-label">Recipients with no donor</div>'
+            )
+            html_parts.append("</div>")
         html_parts.append('<div class="metric-box">')
         html_parts.append(f'<div class="metric-value">{metrics["n_donors"]}</div>')
         html_parts.append('<div class="metric-label">Donors</div>')
@@ -797,7 +838,7 @@ def match_diagnostics(
     ----------
     result : Dict
         Matching result from nnd_hotdeck containing:
-        - 'noad.index': Array of donor indices
+        - 'noad.index': Array of donor indices (-1 if none)
         - 'dist.rd': Array of distances
         - 'mtc.ids': DataFrame with matched IDs
     data_rec : pd.DataFrame
